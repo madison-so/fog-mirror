@@ -8,6 +8,8 @@ const PEN = 4.6;     // base line width in CSS px
 
 const mk = (w, h) => { const c = document.createElement('canvas'); c.width = Math.max(1, w | 0); c.height = Math.max(1, h | 0); return c; };
 const cover = (sw, sh, w, h) => { const r = Math.max(w / sw, h / sh), cw = w / r, ch = h / r; return [(sw - cw) / 2, (sh - ch) / 2, cw, ch]; };
+// "contain": the whole camera frame fits on screen (crop rectangle can be bigger than the video)
+const contain = (sw, sh, w, h) => { const r = Math.min(w / sw, h / sh), cw = w / r, ch = h / r; return [(sw - cw) / 2, (sh - ch) / 2, cw, ch]; };
 const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, r: (a.r + b.r) / 2, h: a.h });
 
 // Smooth strokes: a quadratic curve through midpoints, so lines bend instead of making corners.
@@ -79,7 +81,8 @@ export default class FogEngine {
     // state
     this.camOn = false; this.srcDirty = true;
     this.fogHeld = false; this.fogBurstT = 0; this.fogAcc = 0; this.cleanReq = false;
-    this.breathOn = false; this.breath = 0; this.blowT = 0; this.lowLvl = 0;
+    this.breathOn = false; this.breath = 0; this.blowT = 0; this.micRms = 0; this.micFlat = 0; this.noiseFloor = null; this.micLevel = 0;
+    this.wide = true; this.zoomInfo = 'n/a';
     this.actx = null; this.analyser = null; this.micTrack = null;
     this.recorder = null; this.recStart = 0;
     this.ptrs = new Map(); this.pencilSeen = false;
@@ -192,20 +195,37 @@ export default class FogEngine {
     this.micTrack = track;
     try {
       const ac = this.actx || new (window.AudioContext || window.webkitAudioContext)(); this.actx = ac; ac.resume();
-      const an = ac.createAnalyser(); an.fftSize = 1024; an.smoothingTimeConstant = 0.6;
+      const an = ac.createAnalyser(); an.fftSize = 2048; an.smoothingTimeConstant = 0.3;
       ac.createMediaStreamSource(new MediaStream([track])).connect(an);
-      this.analyser = an; this.fbuf = new Uint8Array(an.frequencyBinCount);
+      this.analyser = an; this.tbuf = new Float32Array(an.fftSize); this.fdb = new Float32Array(an.frequencyBinCount);
     } catch { /* no audio analysis */ }
   }
+  // Breath detection. Blowing on a mic is loud, steady, noise-like sound (a "hiss"), while speech is
+  // made of tones. So: loud compared with the room (adaptive noise floor) + spectrally flat + held ~0.15s.
   listen(dt) {
-    if (!this.analyser || !this.breathOn) { this.breath = Math.max(0, this.breath - dt); return; }
-    const an = this.analyser, f = this.fbuf; an.getByteFrequencyData(f);
-    const lo = Math.max(1, Math.round(500 / (an.context.sampleRate / an.fftSize)));
-    let l = 0, all = 0; for (let i = 1; i < f.length; i++) { all += f[i]; if (i <= lo) l += f[i]; }
-    this.lowLvl = l / lo;
-    const blowing = this.lowLvl > 160 && l / Math.max(1, all) > 0.2;
-    this.blowT = blowing ? this.blowT + dt : 0;                 // a sustained blow, so talking won't fog it
-    this.breath = this.blowT > 0.35 ? Math.min(1, this.breath + dt * 3) : Math.max(0, this.breath - dt * 0.8);
+    const an = this.analyser;
+    if (!an) { this.breath = Math.max(0, this.breath - dt); this.micLevel = 0; return; }
+    an.getFloatTimeDomainData(this.tbuf);
+    let sum = 0; for (let i = 0; i < this.tbuf.length; i++) sum += this.tbuf[i] * this.tbuf[i];
+    const rms = Math.sqrt(sum / this.tbuf.length); this.micRms = rms;
+    an.getFloatFrequencyData(this.fdb);
+    const hz = an.context.sampleRate / an.fftSize, lo = Math.max(1, Math.round(80 / hz)), hi = Math.min(this.fdb.length - 1, Math.round(5000 / hz));
+    let logSum = 0, linSum = 0, n = 0;
+    for (let i = lo; i <= hi; i++) { const p = Math.pow(10, Math.max(-140, this.fdb[i]) / 10) + 1e-14; logSum += Math.log(p); linSum += p; n++; }
+    const flat = n ? Math.exp(logSum / n) / (linSum / n) : 0; this.micFlat = flat;
+    // the room's background level, learned only while it's quiet
+    if (this.noiseFloor == null || this.noiseFloor < 1e-4) this.noiseFloor = Math.max(rms, 1e-4);
+    else if (rms < this.noiseFloor * 2.5) this.noiseFloor += (rms - this.noiseFloor) * Math.min(1, dt * 0.8);
+    else this.noiseFloor += (rms - this.noiseFloor) * Math.min(1, dt * 0.01);   // a loud room slowly raises it; a blow doesn't
+    const thr = Math.max(0.02, this.noiseFloor * 4);
+    this.micLevel = Math.min(1, rms / (thr * 1.6));
+    const blowing = rms > thr && flat > 0.18;
+    this.blowT = blowing ? this.blowT + dt : Math.max(0, this.blowT - dt * 2);
+    const active = this.breathOn && this.blowT > 0.15;
+    this.breath = active ? Math.min(1, this.breath + dt * 4) : Math.max(0, this.breath - dt * 1.2);
+    const lvl = Math.round(this.micLevel * 20) / 20;   // drives the Breath button's meter without re-rendering React
+    if (lvl !== this._lvl) { this._lvl = lvl; document.documentElement.style.setProperty('--mic', lvl); }
+    if (blowing !== this._blowing) { this._blowing = blowing; document.documentElement.classList.toggle('blowing', blowing); }
   }
 
   // ---------- frame ----------
@@ -217,7 +237,7 @@ export default class FogEngine {
 
     // fog never returns on its own; it only thickens when you hold Fog, tap it, or blow (if Breath is on)
     if (this.cleanReq) { gl.bindFramebuffer(gl.FRAMEBUFFER, this.maskA.f); gl.clearColor(1, 1, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT); this.cleanReq = false; this.fogAcc = 0; }
-    const rate = (this.fogBurstT > 0 ? 3 : 0) + (this.fogHeld ? 1.4 : 0) + (this.breathOn ? this.breath * 1.6 : 0);
+    const rate = (this.fogBurstT > 0 ? 3 : 0) + (this.fogHeld ? 1.4 : 0) + (this.breathOn ? this.breath * 2.2 : 0);
     this.fogAcc += rate * dt;
     const steps = Math.floor(this.fogAcc * 255);
     if (steps > 0) { // linear 1/255 steps on the GPU, so it never stalls or bands
@@ -243,9 +263,11 @@ export default class FogEngine {
       ? { s: v, w: v.videoWidth, h: v.videoHeight, mirror: true, live: true }
       : { s: this.scene, w: 1280, h: 800, mirror: false, live: false };
     if (src.live || this.srcDirty) { this.upload(this.srcTex, src.s); this.srcDirty = false; }
-    const [cx, cy, cw, ch] = cover(src.w, src.h, this.W, this.H), crop = [cx / src.w, cy / src.h, cw / src.w, ch / src.h];
+    const norm = ([x, y, w, h]) => [x / src.w, y / src.h, w / src.w, h / src.h];
+    const coverCrop = norm(cover(src.w, src.h, this.W, this.H));
+    const crop = (src.live && this.wide) ? norm(contain(src.w, src.h, this.W, this.H)) : coverCrop;
 
-    this.pass(P.down, this.blurA, u => { this.bindTex(0, this.srcTex, u.uSrc); gl.uniform4fv(u.uCrop, crop); gl.uniform1f(u.uMirror, src.mirror ? 1 : 0); });
+    this.pass(P.down, this.blurA, u => { this.bindTex(0, this.srcTex, u.uSrc); gl.uniform4fv(u.uCrop, crop); gl.uniform4fv(u.uCover, coverCrop); gl.uniform1f(u.uMirror, src.mirror ? 1 : 0); });
     for (const r of [1, 2.2]) {
       this.pass(P.blur, this.blurB, u => { this.bindTex(0, this.blurA.t, u.uT); gl.uniform2f(u.uDir, r / this.blurA.w, 0); });
       this.pass(P.blur, this.blurA, u => { this.bindTex(0, this.blurB.t, u.uT); gl.uniform2f(u.uDir, 0, r / this.blurA.h); });
@@ -266,20 +288,37 @@ export default class FogEngine {
   /** Start the camera (and mic). Resolves to { camera, mic, error }. Call from a tap. */
   async startCamera() {
     try { this.actx = this.actx || new (window.AudioContext || window.webkitAudioContext)(); this.actx.resume(); } catch { /* ignore */ }
-    const vc = { facingMode: 'user', width: { ideal: 1920 }, height: { ideal: 1080 } };
+    // 4:3 is the iPad front camera's full sensor; 16:9 would crop the top and bottom off.
+    const vc = { facingMode: 'user', width: { ideal: 1920 }, height: { ideal: 1440 } };
+    // Raw mic: noise suppression would filter out the sound of breath.
+    const ac = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
     try {
-      const s = await navigator.mediaDevices.getUserMedia({ video: vc, audio: { echoCancellation: true, noiseSuppression: true } });
+      const s = await navigator.mediaDevices.getUserMedia({ video: vc, audio: ac });
       this.video.srcObject = new MediaStream(s.getVideoTracks()); await this.video.play(); this.camOn = true;
+      await this.zoomOut(s.getVideoTracks()[0]);
       if (s.getAudioTracks()[0]) this.setupMic(s.getAudioTracks()[0]);
       return { camera: true, mic: !!this.micTrack };
     } catch {
       try {
         const s = await navigator.mediaDevices.getUserMedia({ video: vc });
         this.video.srcObject = s; await this.video.play(); this.camOn = true;
+        await this.zoomOut(s.getVideoTracks()[0]);
         return { camera: true, mic: false };
       } catch (e) { return { camera: false, mic: false, error: e }; }
     }
   }
+  /** Ask the camera for its widest zoom (supported on recent iPadOS/Safari and Chrome). */
+  async zoomOut(track) {
+    try {
+      const caps = track?.getCapabilities?.();
+      if (caps && caps.zoom) {
+        await track.applyConstraints({ advanced: [{ zoom: caps.zoom.min }] });
+        this.zoomInfo = `${caps.zoom.min}× (range ${caps.zoom.min}–${caps.zoom.max})`;
+      } else this.zoomInfo = 'not adjustable';
+    } catch { this.zoomInfo = 'not adjustable'; }
+  }
+  /** true = show the whole camera frame, false = fill the screen (crops the edges). */
+  setWide(on) { this.wide = on; }
   stopCamera() {
     if (this.recorder) this.recorder.stop();
     this.video.srcObject?.getTracks().forEach(t => t.stop()); this.micTrack?.stop();
@@ -290,7 +329,7 @@ export default class FogEngine {
   fogUp() { this.fogBurstT = 0.7; }
   clean() { this.cleanReq = true; }
   get hasMic() { return !!this.analyser; }
-  setBreath(on) { this.breathOn = on && !!this.analyser; return this.breathOn; }
+  setBreath(on) { this.actx?.resume(); this.breathOn = on && !!this.analyser; return this.breathOn; }
   get pencilActive() { return this.pencilSeen; }
 
   /** PNG of exactly what's on the mirror. */
@@ -323,7 +362,9 @@ export default class FogEngine {
   debugInfo() {
     return {
       fps: Math.round(this.fps), size: `${this.W}×${this.H}`, camera: this.camOn, mic: !!this.micTrack,
-      pencil: this.pencilSeen, breath: this.breathOn ? `${this.lowLvl.toFixed(0)} / ${this.breath.toFixed(2)}` : 'off',
+      pencil: this.pencilSeen, zoom: this.zoomInfo, view: this.wide ? 'wide (whole frame)' : 'fill',
+      video: this.camOn ? `${this.video.videoWidth}×${this.video.videoHeight}` : '–',
+      breath: `${this.breathOn ? 'on' : 'off'}  level ${this.micRms.toFixed(3)}  floor ${(this.noiseFloor || 0).toFixed(3)}  hiss ${this.micFlat.toFixed(2)}  ${this.blowT > 0.15 ? 'BLOWING' : ''}`,
       recording: !!this.recorder, format: pickRecordingType() || '',
     };
   }

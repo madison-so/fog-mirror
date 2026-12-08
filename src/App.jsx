@@ -19,6 +19,7 @@ export default function App() {
   const [recSeconds, setRecSeconds] = useState(0);
   const [counting, setCounting] = useState(false);
   const [breathOn, setBreathOn] = useState(false);
+  const [wide, setWide] = useState(true);
   const [review, setReview] = useState(null); // { kind: 'photo'|'video', blob, ext }
   const [debug, setDebug] = useState(false);
   const [glError, setGlError] = useState(null);
@@ -58,7 +59,8 @@ export default function App() {
     const tablet = isTablet();
     if (!useCamera) { showHint(tablet ? 'Write on the fog with your Apple Pencil' : 'Write on the fog with your finger or mouse'); return; }
     const res = await engineRef.current.startCamera();
-    if (res.camera && res.mic) showHint(tablet ? 'Write on the fog with your Apple Pencil · tap Record when you’re ready' : 'Write on the fog · tap Record when you’re ready');
+    if (res.mic) setBreathOn(engineRef.current.setBreath(true));   // breath is on by default when there's a mic
+    if (res.camera && res.mic) showHint(tablet ? 'Write with your Apple Pencil · blow on the mic to fog it up · tap Record when ready' : 'Write on the fog · blow on the mic to fog it up · tap Record when ready');
     else if (res.camera) showHint('No mic, so the recording will be silent.');
     else showHint(location.protocol === 'https:' || location.hostname === 'localhost'
       ? 'Camera isn’t available here — you can still write on the fog.'
@@ -90,8 +92,13 @@ export default function App() {
     const engine = engineRef.current;
     if (!engine?.hasMic) { showHint('Breath needs the microphone — start with the camera and allow the mic.'); return; }
     const on = engine.setBreath(!breathOn); setBreathOn(on);
-    showHint(on ? 'Blow on the mic to fog it up.' : 'Breath off.', 3000);
+    showHint(on ? 'Blow steadily on the mic (top edge of the iPad) to fog it up.' : 'Breath off.', 3500);
   }, [breathOn, showHint]);
+
+  const toggleWide = useCallback(() => {
+    const next = !wide; setWide(next); engineRef.current?.setWide(next);
+    showHint(next ? 'Wide: the whole camera picture.' : 'Fill: camera fills the screen.', 2500);
+  }, [wide, showHint]);
 
   // Keyboard shortcuts (handy with an iPad keyboard): R record, space fog, C clean, S photo, D readouts, Esc exit.
   useEffect(() => {
@@ -122,7 +129,7 @@ export default function App() {
       {started && <>
         <div className="hint" style={{ opacity: hint.visible ? 1 : 0 }}>{hint.text}</div>
         <Toolbar
-          recording={recording} recSeconds={recSeconds} breathOn={breathOn}
+          recording={recording} recSeconds={recSeconds} breathOn={breathOn} wide={wide} onWide={toggleWide}
           onRecord={toggleRecord}
           onFogHold={on => engineRef.current?.setFogHeld(on)}
           onClean={() => engineRef.current?.clean()}

@@ -13,6 +13,8 @@ export default function Readout({ engineRef }) {
 `fps      ${info.fps}
 size     ${info.size}
 camera   ${info.camera ? 'on' : 'off'}  mic ${info.mic ? 'on' : 'off'}
+video    ${info.video}  zoom ${info.zoom}
+view     ${info.view}
 pencil   ${info.pencil ? 'yes (fingers ignored)' : 'not yet'}
 breath   ${info.breath}
 record   ${info.recording ? 'on' : 'off'}  ${info.format}`}</pre>
