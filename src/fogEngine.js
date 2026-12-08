@@ -7,7 +7,7 @@ const MS = 0.5;      // mask resolution relative to the canvas
 const PEN = 9.2;     // base line width for touch / mouse, CSS px
 const AIR = 14;      // base line width for finger drawing, CSS px
 const WIPE_MIN = 34;  // smallest knock-wipe radius, CSS px (it grows with the hand's size on camera)
-const REVEAL_DELAY = 1500, REVEAL_FADE = 20;    // 1.5 s after writing starts, the mirror very slowly clears over ~20 s
+const REVEAL_DELAY = 1000, REVEAL_FADE = 10;    // 1 s after the last stroke, the mirror slowly clears over ~10 s
 // "Pointing" = index finger straight while the other fingers are curled. Straightness is the cosine of the
 // bend at the finger's middle joint (1 = perfectly straight). Hysteresis: start above ON, stop below OFF.
 const IDX_ON = 0.82, IDX_OFF = 0.6, CURL = 0.45;
@@ -104,11 +104,12 @@ export default class FogEngine {
     this.scene = makeScene();
     this.W = 0; this.H = 0; this.DPR = 1;
     this.stamps = [];
-    // Writing on fogged glass starts the reveal countdown; 1.5 s later the whole mirror slowly clears.
-    // Writing during the fade pauses it; it carries on 1.5 s after the last stroke.
+    // The mirror starts clearing 1 s after the last stroke. Writing during the fade pauses it,
+    // and it carries on from the same point 1 s after you stop.
     this.reveal = 'idle'; this.revealAt = 0; this.revealLeft = 0; this.revealP = 0; this.revealP0 = 0; this.revealStart = 0;
     this.stampFn = (x, y, r, hard) => {
       if (this.reveal === 'idle') { this.reveal = 'armed'; this.revealAt = performance.now() + REVEAL_DELAY; this.revealP0 = 0; this.revealLeft = 0; this.revealP = 0; }
+      else if (this.reveal === 'armed') this.revealAt = performance.now() + REVEAL_DELAY;   // still writing: wait for the last stroke
       else if (this.reveal === 'clearing' || this.reveal === 'paused') {   // writing pauses the fade
         this.reveal = 'paused'; this.revealP0 = this.revealP; this.revealAt = performance.now() + REVEAL_DELAY;
       }
