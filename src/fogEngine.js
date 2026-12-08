@@ -1,0 +1,339 @@
+// FogEngine: everything that isn't UI.
+// WebGL fog rendering, Apple Pencil / touch / mouse input, mic, photos and canvas recording.
+// The React components only call the public methods at the bottom of the class.
+import { QUAD_VS, SH, STAMP_VS, STAMP_FS } from './shaders.js';
+
+const MS = 0.5;      // mask resolution relative to the canvas
+const PEN = 4.6;     // base line width in CSS px
+
+const mk = (w, h) => { const c = document.createElement('canvas'); c.width = Math.max(1, w | 0); c.height = Math.max(1, h | 0); return c; };
+const cover = (sw, sh, w, h) => { const r = Math.max(w / sw, h / sh), cw = w / r, ch = h / r; return [(sw - cw) / 2, (sh - ch) / 2, cw, ch]; };
+const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, r: (a.r + b.r) / 2, h: a.h });
+
+// Smooth strokes: a quadratic curve through midpoints, so lines bend instead of making corners.
+class Stroker {
+  constructor(stamp) { this.stamp = stamp; this.pts = []; }
+  reset() { const P = this.pts; if (P.length >= 2) this.seg(mid(P[P.length - 2], P[P.length - 1]), P[P.length - 1], P[P.length - 1]); this.pts = []; }
+  add(p) {
+    const P = this.pts; P.push(p); if (P.length > 4) P.shift();
+    const n = P.length;
+    if (n === 1) { this.stamp(p.x, p.y, p.r, p.h); return; }
+    if (n === 2) { this.seg(P[0], P[0], mid(P[0], P[1])); return; }
+    this.seg(mid(P[n - 3], P[n - 2]), P[n - 2], mid(P[n - 2], P[n - 1]));
+  }
+  seg(a, c, b) {
+    const len = Math.hypot(c.x - a.x, c.y - a.y) + Math.hypot(b.x - c.x, b.y - c.y);
+    const steps = Math.max(1, Math.ceil(len / Math.max(0.6, Math.min(a.r, b.r) * 0.18)));
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps, u = 1 - t;
+      this.stamp(u * u * a.x + 2 * u * t * c.x + t * t * b.x, u * u * a.y + 2 * u * t * c.y + t * t * b.y, a.r + (b.r - a.r) * t, a.h);
+    }
+  }
+}
+
+function makeScene() { // a warm bathroom shown when there's no camera
+  const c = mk(1280, 800), x = c.getContext('2d');
+  let g = x.createLinearGradient(0, 0, 0, 800); g.addColorStop(0, '#e9c9a8'); g.addColorStop(1, '#c99b78'); x.fillStyle = g; x.fillRect(0, 0, 1280, 800);
+  g = x.createRadialGradient(330, 170, 10, 330, 170, 520); g.addColorStop(0, 'rgba(255,240,210,1)'); g.addColorStop(0.25, 'rgba(255,226,180,.65)'); g.addColorStop(1, 'rgba(255,220,180,0)');
+  x.fillStyle = g; x.fillRect(0, 0, 1280, 800);
+  x.fillStyle = '#e6e9ea'; x.fillRect(0, 520, 1280, 280); x.strokeStyle = 'rgba(120,130,135,.35)'; x.lineWidth = 3;
+  for (let i = 0; i <= 1280; i += 80) { x.beginPath(); x.moveTo(i, 520); x.lineTo(i, 800); x.stroke(); }
+  for (let j = 520; j <= 800; j += 80) { x.beginPath(); x.moveTo(0, j); x.lineTo(1280, j); x.stroke(); }
+  x.fillStyle = '#8fb3a6'; x.fillRect(820, 300, 150, 330);
+  x.fillStyle = '#4f6b4a'; for (let i = 0; i < 9; i++) { x.beginPath(); x.ellipse(1060 + Math.cos(i) * 40, 330 + i * 14, 16, 60, i * 0.7, 0, 7); x.fill(); }
+  return c;
+}
+
+export function pickRecordingType() {
+  if (typeof window === 'undefined' || !window.MediaRecorder) return null;
+  return ['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
+    .find(t => { try { return MediaRecorder.isTypeSupported(t); } catch { return false; } }) || '';
+}
+
+export default class FogEngine {
+  /** @param {HTMLCanvasElement} canvas  @param {HTMLVideoElement} video  @param {{onRecordingDone?:(blob:Blob,ext:string)=>void}} opts */
+  constructor(canvas, video, opts = {}) {
+    this.canvas = canvas; this.video = video; this.opts = opts;
+    this.touchDev = matchMedia('(pointer:coarse)').matches;
+    this.tablet = this.touchDev && Math.min(screen.width, screen.height) >= 700;
+
+    // preserveDrawingBuffer keeps the last frame readable for photos and Safari's canvas recording
+    const gl = canvas.getContext('webgl', { alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
+    if (!gl) throw new Error('WebGL is not available');
+    this.gl = gl;
+    this.extMax = gl.getExtension('EXT_blend_minmax');
+    this.maxPoint = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE)[1] || 64;
+
+    this.P = {}; for (const k in SH) this.P[k] = this.program(QUAD_VS, SH[k], 'p');
+    this.P.stamp = this.program(STAMP_VS, STAMP_FS, 'a');
+    this.quadBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    this.pointBuf = gl.createBuffer();
+    this.srcTex = this.newTex(1, 1); this.dropsTex = this.newTex(1, 1);
+
+    this.scene = makeScene();
+    this.W = 0; this.H = 0; this.DPR = 1;
+    this.stamps = [];
+    this.stampFn = (x, y, r, hard) => this.stamps.push(x * MS, y * MS, Math.min(this.maxPoint, r * 2 * MS), hard);
+
+    // state
+    this.camOn = false; this.srcDirty = true;
+    this.fogHeld = false; this.fogBurstT = 0; this.fogAcc = 0; this.cleanReq = false;
+    this.breathOn = false; this.breath = 0; this.blowT = 0; this.lowLvl = 0;
+    this.actx = null; this.analyser = null; this.micTrack = null;
+    this.recorder = null; this.recStart = 0;
+    this.ptrs = new Map(); this.pencilSeen = false;
+    this.fps = 60; this.last = performance.now();
+
+    this.bindInput();
+    this.onResize = () => this.resize();
+    addEventListener('resize', this.onResize); window.visualViewport?.addEventListener('resize', this.onResize);
+    this.resize();
+    this.raf = requestAnimationFrame(t => this.frame(t));
+  }
+
+  // ---------- GL helpers ----------
+  compile(type, src) { const gl = this.gl, s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+  program(vs, fs, attr) {
+    const gl = this.gl, p = gl.createProgram();
+    gl.attachShader(p, this.compile(gl.VERTEX_SHADER, vs)); gl.attachShader(p, this.compile(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    const u = {}, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+    for (let i = 0; i < n; i++) { const nm = gl.getActiveUniform(p, i).name; u[nm] = gl.getUniformLocation(p, nm); }
+    return { p, u, loc: gl.getAttribLocation(p, attr) };
+  }
+  newTex(w, h) {
+    const gl = this.gl, t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null); return t;
+  }
+  newFbo(w, h) {
+    const gl = this.gl, t = this.newTex(w, h), f = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0); gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { t, f, w, h };
+  }
+  bindTex(unit, t, loc) { const gl = this.gl; gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(loc, unit); }
+  upload(t, src) { const gl = this.gl; gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src); }
+  pass(prog, target, setup) {
+    const gl = this.gl;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target ? target.f : null); gl.viewport(0, 0, target ? target.w : this.W, target ? target.h : this.H);
+    gl.useProgram(prog.p); setup(prog.u);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf); gl.enableVertexAttribArray(prog.loc); gl.vertexAttribPointer(prog.loc, 2, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  // ---------- sizing ----------
+  resize() {
+    if (this.recorder) return; // keep the video size steady while recording
+    const gl = this.gl, c = this.canvas;
+    const cw = c.clientWidth || innerWidth, ch = c.clientHeight || innerHeight;
+    let dpr = Math.min(devicePixelRatio || 1, this.tablet ? 2 : (this.touchDev ? 1.25 : 1.5));
+    dpr = Math.min(dpr, 2560 / Math.max(cw, ch));
+    const W = Math.round(cw * dpr), H = Math.round(ch * dpr);
+    if (W === this.W && H === this.H) return;
+    this.DPR = dpr; this.W = W; this.H = H; c.width = W; c.height = H;
+    const old = this.maskA; this.MW = Math.round(W * MS); this.MH = Math.round(H * MS);
+    this.maskA = this.newFbo(this.MW, this.MH); this.maskB = this.newFbo(this.MW, this.MH);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.maskA.f); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+    if (old) this.pass(this.P.decay, this.maskA, u => { this.bindTex(0, old.t, u.uT); gl.uniform1f(u.uDec, 0); });
+    this.blurA = this.newFbo(Math.max(8, Math.round(W / 6)), Math.max(8, Math.round(H / 6))); this.blurB = this.newFbo(this.blurA.w, this.blurA.h);
+    this.buildDrops(); this.srcDirty = true;
+  }
+  buildDrops() { // condensation beads shown while fogging
+    const { W, H, DPR } = this, c = mk(W, H), x = c.getContext('2d'), n = (W * H) / (1100 * DPR);
+    for (let i = 0; i < n; i++) {
+      const big = Math.random() < 0.05, r = (big ? 2.5 + Math.random() * 4 : 0.6 + Math.random() * 1.7) * DPR, px = Math.random() * W, py = Math.random() * H;
+      x.fillStyle = 'rgba(40,50,55,.16)'; x.beginPath(); x.arc(px, py + r * 0.35, r, 0, 7); x.fill();
+      x.fillStyle = 'rgba(255,255,255,.42)'; x.beginPath(); x.arc(px, py, r, 0, 7); x.fill();
+      x.fillStyle = 'rgba(255,255,255,.85)'; x.beginPath(); x.arc(px - r * 0.3, py - r * 0.35, r * 0.33, 0, 7); x.fill();
+    }
+    this.upload(this.dropsTex, c);
+  }
+
+  // ---------- input: Apple Pencil first ----------
+  // Once a pencil touches the glass, fingers and palms are ignored. Before that, one finger or a mouse writes.
+  bindInput() {
+    const c = this.canvas;
+    this.onDown = e => {
+      e.preventDefault();
+      if (e.pointerType === 'pen' && !this.pencilSeen) {
+        this.pencilSeen = true;
+        for (const [id, st] of this.ptrs) if (st.type === 'touch') { st.s.reset(); this.ptrs.delete(id); }
+      }
+      if (this.pencilSeen && e.pointerType === 'touch') return;
+      if (e.pointerType === 'touch' && [...this.ptrs.values()].some(st => st.type === 'touch')) return;
+      try { c.setPointerCapture(e.pointerId); } catch { /* not supported */ }
+      this.ptrs.set(e.pointerId, { s: new Stroker(this.stampFn), last: null, v: null, type: e.pointerType });
+      this.pointerAt(e, e);
+    };
+    this.onMove = e => {
+      if (!this.ptrs.has(e.pointerId)) return;
+      const evs = (e.getCoalescedEvents && e.getCoalescedEvents()) || [];
+      for (const ce of (evs.length ? evs : [e])) this.pointerAt(e, ce);
+    };
+    this.onUp = e => { const st = this.ptrs.get(e.pointerId); if (st) st.s.reset(); this.ptrs.delete(e.pointerId); };
+    this.onGesture = e => e.preventDefault();
+    c.addEventListener('pointerdown', this.onDown); c.addEventListener('pointermove', this.onMove);
+    c.addEventListener('pointerup', this.onUp); c.addEventListener('pointercancel', this.onUp);
+    document.addEventListener('gesturestart', this.onGesture);
+  }
+  pointerAt(e, ce) {
+    const st = this.ptrs.get(e.pointerId), D = this.DPR, x = ce.clientX * D, y = ce.clientY * D, t = (ce.timeStamp || performance.now()) / 1000;
+    const speed = st.last ? Math.hypot(x - st.last.x, y - st.last.y) / D / Math.max(0.004, t - st.last.t) : 0;
+    st.v = st.v == null ? speed : st.v + (speed - st.v) * 0.2; st.last = { x, y, t };
+    let r = PEN * D * Math.max(0.7, Math.min(1.15, 1.12 - st.v / 3000));
+    if (st.type === 'pen') r *= 0.45 + Math.min(1, ce.pressure || 0.5) * 1.1; // press harder, wider line
+    st.s.add({ x, y, r, h: 0.55 });
+  }
+
+  // ---------- mic ----------
+  setupMic(track) {
+    this.micTrack = track;
+    try {
+      const ac = this.actx || new (window.AudioContext || window.webkitAudioContext)(); this.actx = ac; ac.resume();
+      const an = ac.createAnalyser(); an.fftSize = 1024; an.smoothingTimeConstant = 0.6;
+      ac.createMediaStreamSource(new MediaStream([track])).connect(an);
+      this.analyser = an; this.fbuf = new Uint8Array(an.frequencyBinCount);
+    } catch { /* no audio analysis */ }
+  }
+  listen(dt) {
+    if (!this.analyser || !this.breathOn) { this.breath = Math.max(0, this.breath - dt); return; }
+    const an = this.analyser, f = this.fbuf; an.getByteFrequencyData(f);
+    const lo = Math.max(1, Math.round(500 / (an.context.sampleRate / an.fftSize)));
+    let l = 0, all = 0; for (let i = 1; i < f.length; i++) { all += f[i]; if (i <= lo) l += f[i]; }
+    this.lowLvl = l / lo;
+    const blowing = this.lowLvl > 160 && l / Math.max(1, all) > 0.2;
+    this.blowT = blowing ? this.blowT + dt : 0;                 // a sustained blow, so talking won't fog it
+    this.breath = this.blowT > 0.35 ? Math.min(1, this.breath + dt * 3) : Math.max(0, this.breath - dt * 0.8);
+  }
+
+  // ---------- frame ----------
+  frame(now) {
+    const gl = this.gl, P = this.P, dt = Math.min(0.05, (now - this.last) / 1000);
+    this.last = now; this.fps += (1 / Math.max(dt, 1e-3) - this.fps) * 0.05;
+    if (this.fogBurstT > 0) this.fogBurstT -= dt;
+    this.listen(dt);
+
+    // fog never returns on its own; it only thickens when you hold Fog, tap it, or blow (if Breath is on)
+    if (this.cleanReq) { gl.bindFramebuffer(gl.FRAMEBUFFER, this.maskA.f); gl.clearColor(1, 1, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT); this.cleanReq = false; this.fogAcc = 0; }
+    const rate = (this.fogBurstT > 0 ? 3 : 0) + (this.fogHeld ? 1.4 : 0) + (this.breathOn ? this.breath * 1.6 : 0);
+    this.fogAcc += rate * dt;
+    const steps = Math.floor(this.fogAcc * 255);
+    if (steps > 0) { // linear 1/255 steps on the GPU, so it never stalls or bands
+      const dec = steps / 255; this.fogAcc -= dec;
+      this.pass(P.decay, this.maskB, u => { this.bindTex(0, this.maskA.t, u.uT); gl.uniform1f(u.uDec, dec); });
+      [this.maskA, this.maskB] = [this.maskB, this.maskA];
+    }
+
+    if (this.stamps.length) { // new strokes into the mask; MAX blending keeps overlaps smooth
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.maskA.f); gl.viewport(0, 0, this.MW, this.MH);
+      gl.useProgram(P.stamp.p); gl.uniform2f(P.stamp.u.uM, this.MW, this.MH);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.pointBuf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(this.stamps), gl.DYNAMIC_DRAW);
+      gl.enableVertexAttribArray(P.stamp.loc); gl.vertexAttribPointer(P.stamp.loc, 4, gl.FLOAT, false, 0, 0);
+      gl.enable(gl.BLEND);
+      if (this.extMax) { gl.blendEquation(this.extMax.MAX_EXT); gl.blendFunc(gl.ONE, gl.ONE); }
+      else { gl.blendEquation(gl.FUNC_ADD); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); }
+      gl.drawArrays(gl.POINTS, 0, this.stamps.length / 4);
+      gl.disable(gl.BLEND); gl.blendEquation(gl.FUNC_ADD); this.stamps.length = 0;
+    }
+
+    const v = this.video;
+    const src = (this.camOn && v.readyState >= 2 && v.videoWidth)
+      ? { s: v, w: v.videoWidth, h: v.videoHeight, mirror: true, live: true }
+      : { s: this.scene, w: 1280, h: 800, mirror: false, live: false };
+    if (src.live || this.srcDirty) { this.upload(this.srcTex, src.s); this.srcDirty = false; }
+    const [cx, cy, cw, ch] = cover(src.w, src.h, this.W, this.H), crop = [cx / src.w, cy / src.h, cw / src.w, ch / src.h];
+
+    this.pass(P.down, this.blurA, u => { this.bindTex(0, this.srcTex, u.uSrc); gl.uniform4fv(u.uCrop, crop); gl.uniform1f(u.uMirror, src.mirror ? 1 : 0); });
+    for (const r of [1, 2.2]) {
+      this.pass(P.blur, this.blurB, u => { this.bindTex(0, this.blurA.t, u.uT); gl.uniform2f(u.uDir, r / this.blurA.w, 0); });
+      this.pass(P.blur, this.blurA, u => { this.bindTex(0, this.blurB.t, u.uT); gl.uniform2f(u.uDir, 0, r / this.blurA.h); });
+    }
+    const fogging = this.fogHeld || this.fogBurstT > 0 || this.breath > 0.3;
+    this.pass(P.comp, null, u => {
+      this.bindTex(0, this.srcTex, u.uSrc); this.bindTex(1, this.blurA.t, u.uBlur); this.bindTex(2, this.maskA.t, u.uMask); this.bindTex(3, this.dropsTex, u.uDrops);
+      gl.uniform4fv(u.uCrop, crop); gl.uniform1f(u.uMirror, src.mirror ? 1 : 0);
+      gl.uniform2f(u.uMpx, 1 / this.MW, 1 / this.MH); gl.uniform2f(u.uRes, this.W, this.H); gl.uniform1f(u.uAspect, this.W / this.H);
+      gl.uniform1f(u.uDens, Math.min(0.95, 0.56 + this.breath * 0.2 + (this.fogHeld ? 0.08 : 0)));
+      gl.uniform1f(u.uDropsOn, fogging ? 1 : 0);
+    });
+    this.raf = requestAnimationFrame(t => this.frame(t));
+  }
+
+  // ================= public API =================
+
+  /** Start the camera (and mic). Resolves to { camera, mic, error }. Call from a tap. */
+  async startCamera() {
+    try { this.actx = this.actx || new (window.AudioContext || window.webkitAudioContext)(); this.actx.resume(); } catch { /* ignore */ }
+    const vc = { facingMode: 'user', width: { ideal: 1920 }, height: { ideal: 1080 } };
+    try {
+      const s = await navigator.mediaDevices.getUserMedia({ video: vc, audio: { echoCancellation: true, noiseSuppression: true } });
+      this.video.srcObject = new MediaStream(s.getVideoTracks()); await this.video.play(); this.camOn = true;
+      if (s.getAudioTracks()[0]) this.setupMic(s.getAudioTracks()[0]);
+      return { camera: true, mic: !!this.micTrack };
+    } catch {
+      try {
+        const s = await navigator.mediaDevices.getUserMedia({ video: vc });
+        this.video.srcObject = s; await this.video.play(); this.camOn = true;
+        return { camera: true, mic: false };
+      } catch (e) { return { camera: false, mic: false, error: e }; }
+    }
+  }
+  stopCamera() {
+    if (this.recorder) this.recorder.stop();
+    this.video.srcObject?.getTracks().forEach(t => t.stop()); this.micTrack?.stop();
+    this.camOn = false; this.analyser = null; this.micTrack = null; this.breathOn = false;
+  }
+  /** Hold to keep fogging (true on press, false on release). */
+  setFogHeld(on) { this.fogHeld = on; if (on) this.fogBurstT = 0.7; }
+  fogUp() { this.fogBurstT = 0.7; }
+  clean() { this.cleanReq = true; }
+  get hasMic() { return !!this.analyser; }
+  setBreath(on) { this.breathOn = on && !!this.analyser; return this.breathOn; }
+  get pencilActive() { return this.pencilSeen; }
+
+  /** PNG of exactly what's on the mirror. */
+  snapshot() { return new Promise(res => this.canvas.toBlob(res, 'image/png')); }
+
+  get isRecording() { return !!this.recorder; }
+  get recordingSeconds() { return this.recorder ? (performance.now() - this.recStart) / 1000 : 0; }
+  /** Records only the mirror canvas plus the mic. Calls opts.onRecordingDone(blob, ext) when stopped. */
+  startRecording() {
+    const type = pickRecordingType();
+    if (type === null || !this.canvas.captureStream) return false;
+    const stream = this.canvas.captureStream(30);
+    if (this.micTrack && this.micTrack.readyState === 'live') stream.addTrack(this.micTrack.clone());
+    let rec;
+    try { rec = new MediaRecorder(stream, type ? { mimeType: type, videoBitsPerSecond: 10e6 } : { videoBitsPerSecond: 10e6 }); }
+    catch { rec = new MediaRecorder(stream); }
+    const ext = (rec.mimeType || type).includes('mp4') ? 'mp4' : 'webm', chunks = [];
+    rec.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+    rec.onstop = () => {
+      stream.getTracks().forEach(t => t.stop());
+      const blob = new Blob(chunks, { type: rec.mimeType || 'video/' + ext });
+      this.recorder = null; this.resize();
+      this.opts.onRecordingDone?.(blob, ext);
+    };
+    rec.start(1000); this.recorder = rec; this.recStart = performance.now();
+    return true;
+  }
+  stopRecording() { this.recorder?.stop(); }
+
+  debugInfo() {
+    return {
+      fps: Math.round(this.fps), size: `${this.W}×${this.H}`, camera: this.camOn, mic: !!this.micTrack,
+      pencil: this.pencilSeen, breath: this.breathOn ? `${this.lowLvl.toFixed(0)} / ${this.breath.toFixed(2)}` : 'off',
+      recording: !!this.recorder, format: pickRecordingType() || '',
+    };
+  }
+
+  destroy() {
+    cancelAnimationFrame(this.raf); this.stopCamera();
+    const c = this.canvas;
+    c.removeEventListener('pointerdown', this.onDown); c.removeEventListener('pointermove', this.onMove);
+    c.removeEventListener('pointerup', this.onUp); c.removeEventListener('pointercancel', this.onUp);
+    document.removeEventListener('gesturestart', this.onGesture);
+    removeEventListener('resize', this.onResize); window.visualViewport?.removeEventListener('resize', this.onResize);
+  }
+}
