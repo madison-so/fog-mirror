@@ -21,7 +21,7 @@ export default function App() {
   const [recSeconds, setRecSeconds] = useState(0);
   const [counting, setCounting] = useState(false);
   const [breathOn, setBreathOn] = useState(false);
-  const [wide, setWide] = useState(true);
+  const [wide, setWide] = useState(false);   // Fill by default
   const [review, setReview] = useState(null); // { kind: 'photo'|'video', blob, ext }
   const [debug, setDebug] = useState(false);
   const [glError, setGlError] = useState(null);
@@ -61,10 +61,10 @@ export default function App() {
   const start = useCallback(async (useCamera) => {
     setStarted(true);
     const tablet = isTablet();
-    if (!useCamera) { showHint(tablet ? 'Wipe the fog with your finger' : 'Wipe the fog with your finger or mouse'); return; }
+    if (!useCamera) { showHint('Hold Fog to steam up the glass, then write with your finger'); return; }
     const res = await engineRef.current.startCamera();
     if (res.camera) setBreathOn(engineRef.current.setBreath(true));   // open-mouth breath is on by default with the camera
-    if (res.camera && res.mic) showHint('Point your index finger to write · open your mouth wide and breathe “haaa” to fog it up', 9000);
+    if (res.camera && res.mic) showHint('Breathe “haaa” to fog the glass · point your index finger to write', 9000);
     else if (res.camera) showHint('No mic, so the recording will be silent.');
     else showHint(location.protocol === 'https:' || location.hostname === 'localhost'
       ? 'Camera isn’t available here — you can still write on the fog.'

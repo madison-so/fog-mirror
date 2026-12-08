@@ -6,7 +6,7 @@ import { QUAD_VS, SH, STAMP_VS, STAMP_FS } from './shaders.js';
 const MS = 0.5;      // mask resolution relative to the canvas
 const PEN = 9.2;     // base line width for touch / mouse, CSS px
 const AIR = 14;      // base line width for finger drawing, CSS px
-const REVEAL_DELAY = 1500, REVEAL_FADE = 0.8;   // whole mirror clears 1.5 s after writing starts, over 0.8 s
+const REVEAL_DELAY = 1500, REVEAL_FADE = 10;    // 1.5 s after writing starts, the mirror very slowly clears over ~10 s
 // "Pointing" = index finger straight while the other fingers are curled. Straightness is the cosine of the
 // bend at the finger's middle joint (1 = perfectly straight). Hysteresis: start above ON, stop below OFF.
 const IDX_ON = 0.82, IDX_OFF = 0.6, CURL = 0.45;
@@ -116,7 +116,7 @@ export default class FogEngine {
     this.breathOn = false; this.breath = 0; this.openT = 0; this.breathT = 0;
     this.face = null; this.faceState = 'off'; this.faceTick = 0; this.lastFaceVT = -1;
     this.mouth = { x: 0.5, y: 0.6, open: 0, avg: 0, seen: false, active: false };
-    this.wide = true; this.zoomInfo = 'n/a';
+    this.wide = false; this.zoomInfo = 'n/a';   // Fill by default
     this.actx = null; this.micTrack = null;
     this.recorder = null; this.recStart = 0;
     this.ptrs = new Map();
@@ -130,6 +130,7 @@ export default class FogEngine {
     this.onResize = () => this.resize();
     addEventListener('resize', this.onResize); window.visualViewport?.addEventListener('resize', this.onResize);
     this.resize();
+    this.cleanReq = true;   // the mirror starts clean; breathing fogs it
     this.raf = requestAnimationFrame(t => this.frame(t));
   }
 
@@ -380,11 +381,12 @@ export default class FogEngine {
     this.fogAcc += rate * dt;
     const steps = Math.floor(this.fogAcc * 255);
     // reveal: fog again re-arms it; writing arms it; after the delay the mirror fades clear
-    if (this.reveal === 'done' && (this.fogHeld || this.fogBurstT > 0 || this.breath > 0.3)) this.reveal = 'idle';
+    // fogging again (breath / Fog button) stops a reveal in progress and re-arms it for the next message
+    if ((this.reveal === 'done' || this.reveal === 'clearing') && (this.fogHeld || this.fogBurstT > 0 || this.breath > 0.3)) this.reveal = 'idle';
     if (this.reveal === 'armed' && now >= this.revealAt) { this.reveal = 'clearing'; this.revealLeft = 0; }
     let clear = 0;
-    if (this.reveal === 'clearing') {   // timed by the clock, so it takes 0.8 s even on a slow frame rate
-      const p = Math.min(1, (now - this.revealAt) / 1000 / REVEAL_FADE), eased = p * p * (3 - 2 * p);
+    if (this.reveal === 'clearing') {   // timed by the clock, so it takes the same time on any frame rate
+      const p = Math.min(1, (now - this.revealAt) / 1000 / REVEAL_FADE), eased = p * p * (3 - 2 * p);   // gentle start and finish
       clear = Math.max(0, eased - this.revealLeft); this.revealLeft = eased;
       if (p >= 1) { this.reveal = 'done'; clear = 1; }
     }
@@ -521,7 +523,8 @@ export default class FogEngine {
       hands: `${this.trackerState}  ${this.handTxt}`, zoom: this.zoomInfo, view: this.wide ? 'wide (whole frame)' : 'fill',
       video: this.camOn ? `${this.video.videoWidth}×${this.video.videoHeight}` : '–',
       breath: `${this.breathOn ? 'on' : 'off'}  face ${this.faceState}${this.mouth.seen ? '' : ' (no face)'}  mouth ${this.mouth.avg.toFixed(2)} (on>${MOUTH_ON})  ${this.breath > 0.3 ? 'BREATHING' : ''}`,
-      reveal: this.reveal === 'armed' ? `clears in ${Math.max(0, (this.revealAt - performance.now()) / 1000).toFixed(1)}s` : this.reveal,
+      reveal: this.reveal === 'armed' ? `starts clearing in ${Math.max(0, (this.revealAt - performance.now()) / 1000).toFixed(1)}s`
+        : this.reveal === 'clearing' ? `clearing ${Math.round(this.revealLeft * 100)}%` : this.reveal,
       recording: !!this.recorder, format: pickRecordingType() || '',
     };
   }

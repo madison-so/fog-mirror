@@ -1,7 +1,7 @@
 :root { --ink: #0e0d0d; --pink: #f2b8cb; --rec: #e5484d; }
 * { box-sizing: border-box; min-width: 0; -webkit-tap-highlight-color: transparent; }
 html, body, #root { margin: 0; height: 100%; }
-html, body { background: var(--ink); overflow: hidden; overscroll-behavior: none; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+html, body { background: #ebe5da; overflow: hidden; overscroll-behavior: none; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 body { position: fixed; inset: 0; font: 16px/1.45 Inter, system-ui, sans-serif; color: #fff; }
 
 .mirror { position: fixed; inset: 0; width: 100vw; height: 100vh; height: 100dvh; display: block; touch-action: none; }
@@ -48,22 +48,47 @@ button:focus-visible { outline: 2px solid var(--pink); outline-offset: 2px; }
 .review .row { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
 .review .pink { background: var(--pink); }
 
-.start { position: fixed; inset: 0; background: var(--ink); display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; flex-wrap: wrap;
-  padding: max(40px, 6vw) max(28px, 6vw) max(48px, calc(env(safe-area-inset-bottom) + 32px)); z-index: 5; }
-.start h1 { margin: 0; font: 600 clamp(44px, 8vw, 84px)/1 Inter, system-ui, sans-serif; letter-spacing: -.03em; }
-.start .script { font: 400 clamp(28px, 4vw, 44px)/1.1 "Pinyon Script", cursive; color: var(--pink); margin: 4px 0 20px 4px; }
-.start p { margin: 0 0 24px; color: #bdb6b6; max-width: 40ch; font-size: 17px; }
-.start .go { background: var(--pink); color: var(--ink); font-size: 17px; font-weight: 600; padding: 0 36px; min-height: 54px; border-radius: 4px; }
-.start .alt { margin-top: 12px; font-size: 14px; color: #9b9393; }
-.start .alt button { background: none; color: #e9e3e3; text-decoration: underline; padding: 0 2px; min-height: 36px; font-size: 14px; }
-.keys { display: grid; gap: 8px; font-size: 13px; color: #a69e9e; }
-.key { display: grid; grid-template-columns: 52px auto; gap: 12px; align-items: center; }
-.key span:first-child { justify-self: end; font: 600 11px ui-monospace, Menlo, monospace; background: var(--pink); color: var(--ink); padding: 3px 7px; border-radius: 3px; }
-
-@media (pointer: coarse) { .keys { display: none; } }
+/* ===== Opening page: vintage botanical (striped wallpaper, paper card, Delft tiles) ===== */
+.start { --paper: #f6f2ea; --ink-blue: #2f3a48; --slate: #5b6b79; --sage: #6b7b6a; --greige: #8f8a76;
+  position: fixed; inset: 0; z-index: 5; display: grid; place-items: center; overflow: auto; touch-action: auto;
+  padding: max(28px, env(safe-area-inset-top)) 20px max(28px, env(safe-area-inset-bottom)); color: var(--ink-blue); }
+.start .wallpaper { position: fixed; inset: 0; z-index: -1; }
+.card { position: relative; width: min(540px, 100%); padding: 34px clamp(24px, 5vw, 52px) 28px; text-align: center;
+  background: var(--paper); border: 1px solid #cfc6b6; border-radius: 3px;
+  box-shadow: 0 1px 0 #fffdf8 inset, 0 24px 60px rgba(60, 56, 44, .22), 0 4px 14px rgba(60, 56, 44, .12);
+  animation: card-in .9s cubic-bezier(.2, .7, .2, 1) both; }
+.card::before { content: ""; position: absolute; inset: 9px; border: 1px solid #ddd5c6; border-radius: 2px; pointer-events: none; }
+.card::after { content: ""; position: absolute; inset: 0; border-radius: 3px; pointer-events: none; opacity: .5; mix-blend-mode: multiply;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .55 0 0 0 0 .5 0 0 0 0 .42 0 0 0 .09 0'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E"); }
+@keyframes card-in { from { opacity: 0; transform: translateY(14px); } }
+@media (prefers-reduced-motion: reduce) { .card { animation: none; } }
+.card .poppy { width: clamp(110px, 22vh, 170px); height: auto; display: block; margin: 0 auto 4px; }
+.card h1 { margin: 0; font: 300 clamp(48px, 9vw, 72px)/1 "Cormorant Garamond", Georgia, serif; letter-spacing: -.01em; color: var(--ink-blue); text-wrap: balance; }
+.card h1 em { font-style: italic; font-weight: 400; }
+.card .script { font: 400 clamp(30px, 5.4vw, 42px)/1 "Pinyon Script", cursive; color: var(--sage); margin: 2px 0 10px; transform: rotate(-3deg); }
+.card .rule { display: flex; align-items: center; gap: 10px; width: 62%; margin: 0 auto 14px; }
+.card .rule span { flex: 1; height: 1px; background: #cbbfae; }
+.card .rule svg { width: 18px; height: 18px; flex: none; }
+.card .lede { text-wrap: balance; margin: 0 0 8px; font: italic 400 clamp(19px, 2.6vw, 22px)/1.35 "Cormorant Garamond", Georgia, serif; color: var(--ink-blue); }
+.card .how { text-wrap: pretty; margin: 0 auto 22px; max-width: 36ch; font: 400 16px/1.55 "Cormorant Garamond", Georgia, serif; color: #4e5866; }
+.card .go { min-height: 50px; padding: 0 44px; border-radius: 0; background: var(--ink-blue); color: var(--paper);
+  font: 500 13px/1 Inter, system-ui, sans-serif; letter-spacing: .28em; text-transform: uppercase; box-shadow: 0 0 0 1px var(--ink-blue), 0 0 0 4px var(--paper), 0 0 0 5px #b9b0a0; }
+.card .go:hover { background: #3a4757; }
+.card .go:focus-visible { outline: 2px solid var(--sage); outline-offset: 7px; }
+.card .alt { margin-top: 10px; }
+.card .alt button { min-height: 40px; padding: 0 6px; background: none; color: var(--slate); border-radius: 0;
+  font: italic 400 16px "Cormorant Garamond", Georgia, serif; text-decoration: underline; text-decoration-color: #b9b0a0; text-underline-offset: 4px; }
+.card .tiles { display: flex; justify-content: center; gap: 6px; margin: 20px 0 10px; }
+.card .tile { width: clamp(36px, 8vw, 48px); height: auto; box-shadow: 0 1px 2px rgba(60, 56, 44, .15); }
+.card .note { margin: 0; font: 400 12px Inter, system-ui, sans-serif; color: #8a8576; }
+.keys { position: fixed; right: 20px; bottom: 20px; display: grid; gap: 7px; padding: 14px 16px; background: rgba(246, 242, 234, .92);
+  border: 1px solid #cfc6b6; font: 400 13px "Cormorant Garamond", Georgia, serif; color: #4e5866; }
+.key { display: grid; grid-template-columns: 46px auto; gap: 10px; align-items: center; }
+.key span:first-child { justify-self: end; font: 500 10px Inter, system-ui, sans-serif; letter-spacing: .08em; background: var(--ink-blue, #2f3a48); color: #f6f2ea; padding: 3px 6px; }
+@media (pointer: coarse), (max-width: 1100px) { .keys { display: none; } }
+@media (max-height: 760px) and (orientation: landscape) { .card { padding-top: 22px; } .card .how { display: none; } .card .tiles { margin-top: 14px; } }
 @media (max-width: 600px) {
   .tray { left: max(8px, env(safe-area-inset-left)); right: max(8px, env(safe-area-inset-right)); transform: none; width: auto; max-width: none;
     display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 5px; }
   button { padding: 0 6px; font-size: 13px; min-height: 48px; }
-  .start p { font-size: 15px; }
 }
