@@ -17,7 +17,7 @@ export default function Toolbar({ recording, recSeconds, breathOn, wide, onWide,
           onPointerDown={fogOn} onPointerUp={fogOff} onPointerCancel={fogOff} onPointerLeave={fogOff}>Fog</button>
         <button type="button" title="Wipe it clean (C)" onClick={onClean}>Clean</button>
         <button type="button" title="Save a photo (S)" onClick={onPhoto}>Photo</button>
-        <button type="button" title="Blow on the mic to fog it up" className={breathOn ? 'breath on' : 'breath'} onClick={onBreath}>
+        <button type="button" title="Open your mouth wide and breathe to fog it up" className={breathOn ? 'breath on' : 'breath'} onClick={onBreath}>
           <span className="meter" aria-hidden="true"><i /></span>Breath
         </button>
         <button type="button" title="Show the whole camera picture, or fill the screen" className={wide ? 'on' : ''} onClick={onWide}>{wide ? 'Wide' : 'Fill'}</button>

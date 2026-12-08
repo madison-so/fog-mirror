@@ -10,8 +10,16 @@ export const SH = {
   void main(){vec3 c=texture2D(uT,vq).rgb*.2270270;
   c+=texture2D(uT,vq+uDir*1.3846154).rgb*.3162162;c+=texture2D(uT,vq-uDir*1.3846154).rgb*.3162162;
   c+=texture2D(uT,vq+uDir*3.2307692).rgb*.0702703;c+=texture2D(uT,vq-uDir*3.2307692).rgb*.0702703;gl_FragColor=vec4(c,1.);}`,
- decay: `precision mediump float;varying vec2 vq;uniform sampler2D uT;uniform float uDec;
-  void main(){float m=max(texture2D(uT,vq).a-uDec,0.);gl_FragColor=vec4(m);}`,
+ decay: `precision mediump float;varying vec2 vq;uniform sampler2D uT;uniform float uDec,uLocal,uRad,uAspect,uSeed;uniform vec2 uMouth;
+  float h(vec2 p){return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453);}
+  void main(){
+    float m=texture2D(uT,vq).a;
+    // breath: extra fog around the mouth, fading out to the edge of the breath cloud
+    float fall=uLocal>0.?1.-smoothstep(uRad*.3,uRad,length((vq-uMouth)*vec2(uAspect,1.))):0.;
+    float loc=uLocal*fall;
+    // dithering so tiny amounts still add up smoothly on an 8-bit mask
+    float n=loc>0.?(h(vq*917.3+uSeed)-.5)/255.:0.;
+    gl_FragColor=vec4(max(m-uDec-loc+n,0.));}`,
  comp: `precision mediump float;varying vec2 vq;
   uniform sampler2D uSrc,uBlur,uMask,uDrops;uniform vec4 uCrop;uniform vec2 uMpx,uRes;uniform float uMirror,uDens,uDropsOn,uAspect;
   float h(vec2 p){return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453);}

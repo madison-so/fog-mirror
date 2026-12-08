@@ -55,6 +55,9 @@ class OneEuro {
 
 const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
 const HAND_MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const FACE_MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+// Breath = mouth held open (jawOpen) or rounded like blowing (mouthFunnel), 0..1. Hysteresis + must be held.
+const MOUTH_ON = 0.42, MOUTH_OFF = 0.28, MOUTH_HOLD = 0.25;
 
 function makeScene() { // a warm bathroom shown when there's no camera
   const c = mk(1280, 800), x = c.getContext('2d');
@@ -104,9 +107,11 @@ export default class FogEngine {
     // state
     this.camOn = false; this.srcDirty = true;
     this.fogHeld = false; this.fogBurstT = 0; this.fogAcc = 0; this.cleanReq = false;
-    this.breathOn = false; this.breath = 0; this.blowT = 0; this.micRms = 0; this.micFlat = 0; this.noiseFloor = null; this.micLevel = 0;
+    this.breathOn = false; this.breath = 0; this.openT = 0; this.breathT = 0;
+    this.face = null; this.faceState = 'off'; this.faceTick = 0; this.lastFaceVT = -1;
+    this.mouth = { x: 0.5, y: 0.6, open: 0, avg: 0, seen: false, active: false };
     this.wide = true; this.zoomInfo = 'n/a';
-    this.actx = null; this.analyser = null; this.micTrack = null;
+    this.actx = null; this.micTrack = null;
     this.recorder = null; this.recStart = 0;
     this.ptrs = new Map();
     // camera hand tracking
@@ -166,7 +171,7 @@ export default class FogEngine {
     const old = this.maskA; this.MW = Math.round(W * MS); this.MH = Math.round(H * MS);
     this.maskA = this.newFbo(this.MW, this.MH); this.maskB = this.newFbo(this.MW, this.MH);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.maskA.f); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
-    if (old) this.pass(this.P.decay, this.maskA, u => { this.bindTex(0, old.t, u.uT); gl.uniform1f(u.uDec, 0); });
+    if (old) this.pass(this.P.decay, this.maskA, u => { this.bindTex(0, old.t, u.uT); gl.uniform1f(u.uDec, 0); gl.uniform1f(u.uLocal, 0); });
     this.blurA = this.newFbo(Math.max(8, Math.round(W / 6)), Math.max(8, Math.round(H / 6))); this.blurB = this.newFbo(this.blurA.w, this.blurA.h);
     this.buildDrops(); this.srcDirty = true;
   }
@@ -211,42 +216,51 @@ export default class FogEngine {
     st.s.add({ x, y, r, h: 0.55 });
   }
 
-  // ---------- mic ----------
+  // ---------- mic (recording only) ----------
   setupMic(track) {
     this.micTrack = track;
-    try {
-      const ac = this.actx || new (window.AudioContext || window.webkitAudioContext)(); this.actx = ac; ac.resume();
-      const an = ac.createAnalyser(); an.fftSize = 2048; an.smoothingTimeConstant = 0.3;
-      ac.createMediaStreamSource(new MediaStream([track])).connect(an);
-      this.analyser = an; this.tbuf = new Float32Array(an.fftSize); this.fdb = new Float32Array(an.frequencyBinCount);
-    } catch { /* no audio analysis */ }
+    try { this.actx = this.actx || new (window.AudioContext || window.webkitAudioContext)(); this.actx.resume(); } catch { /* ignore */ }
   }
-  // Breath detection. Blowing on a mic is loud, steady, noise-like sound (a "hiss"), while speech is
-  // made of tones. So: loud compared with the room (adaptive noise floor) + spectrally flat + held ~0.15s.
-  listen(dt) {
-    const an = this.analyser;
-    if (!an) { this.breath = Math.max(0, this.breath - dt); this.micLevel = 0; return; }
-    an.getFloatTimeDomainData(this.tbuf);
-    let sum = 0; for (let i = 0; i < this.tbuf.length; i++) sum += this.tbuf[i] * this.tbuf[i];
-    const rms = Math.sqrt(sum / this.tbuf.length); this.micRms = rms;
-    an.getFloatFrequencyData(this.fdb);
-    const hz = an.context.sampleRate / an.fftSize, lo = Math.max(1, Math.round(80 / hz)), hi = Math.min(this.fdb.length - 1, Math.round(5000 / hz));
-    let logSum = 0, linSum = 0, n = 0;
-    for (let i = lo; i <= hi; i++) { const p = Math.pow(10, Math.max(-140, this.fdb[i]) / 10) + 1e-14; logSum += Math.log(p); linSum += p; n++; }
-    const flat = n ? Math.exp(logSum / n) / (linSum / n) : 0; this.micFlat = flat;
-    // the room's background level, learned only while it's quiet
-    if (this.noiseFloor == null || this.noiseFloor < 1e-4) this.noiseFloor = Math.max(rms, 1e-4);
-    else if (rms < this.noiseFloor * 2.5) this.noiseFloor += (rms - this.noiseFloor) * Math.min(1, dt * 0.8);
-    else this.noiseFloor += (rms - this.noiseFloor) * Math.min(1, dt * 0.01);   // a loud room slowly raises it; a blow doesn't
-    const thr = Math.max(0.02, this.noiseFloor * 4);
-    this.micLevel = Math.min(1, rms / (thr * 1.6));
-    const blowing = rms > thr && flat > 0.18;
-    this.blowT = blowing ? this.blowT + dt : Math.max(0, this.blowT - dt * 2);
-    const active = this.breathOn && this.blowT > 0.15;
-    this.breath = active ? Math.min(1, this.breath + dt * 4) : Math.max(0, this.breath - dt * 1.2);
-    const lvl = Math.round(this.micLevel * 20) / 20;   // drives the Breath button's meter without re-rendering React
+
+  // ---------- face tracking: an open mouth breathes fog onto the mirror ----------
+  async loadFace(V, fs) {
+    if (this.face || this.faceState === 'loading') return;
+    this.faceState = 'loading';
+    try {
+      const opts = d => ({ baseOptions: { modelAssetPath: FACE_MODEL, delegate: d }, runningMode: 'VIDEO', numFaces: 1,
+        outputFaceBlendshapes: true, minFaceDetectionConfidence: 0.5, minFacePresenceConfidence: 0.5, minTrackingConfidence: 0.5 });
+      try { this.face = await V.FaceLandmarker.createFromOptions(fs, opts('GPU')); }
+      catch { this.face = await V.FaceLandmarker.createFromOptions(fs, opts('CPU')); }
+      this.faceState = 'ready';
+    } catch { this.faceState = 'failed'; }
+  }
+  trackFace(now, dt) {
+    const v = this.video, M = this.mouth;
+    if (this.face && this.camOn && v.readyState >= 2 && v.currentTime !== this.lastFaceVT && (++this.faceTick % 2 === 0)) {   // every other frame
+      this.lastFaceVT = v.currentTime;
+      let res; try { res = this.face.detectForVideo(v, now); } catch { res = null; }
+      const L = res?.faceLandmarks?.[0];
+      if (L) {
+        const bs = res.faceBlendshapes?.[0]?.categories || [];
+        const get = n => bs.find(c => c.categoryName === n)?.score || 0;
+        M.open = Math.max(get('jawOpen'), get('mouthFunnel') * 0.95);
+        const [cx, cy, cw, ch] = this.dispCrop;
+        M.x = 1 - ((L[13].x + L[14].x) / 2 - cx) / cw;   // mirrored, screen 0..1
+        M.y = ((L[13].y + L[14].y) / 2 - cy) / ch;
+        M.seen = true;
+      } else { M.seen = false; M.open = 0; }
+    }
+    if (!this.camOn) { M.seen = false; M.open = 0; }
+    M.avg += (M.open - M.avg) * Math.min(1, dt * 8);                 // smooths quick speech movements
+    M.active = M.active ? M.avg > MOUTH_OFF : M.avg > MOUTH_ON;
+    this.openT = M.active ? this.openT + dt : 0;
+    const breathing = this.breathOn && M.seen && this.openT > MOUTH_HOLD;
+    this.breathT = breathing ? this.breathT + dt : 0;                 // how long this breath has lasted
+    this.breath = breathing ? Math.min(1, this.breath + dt * 4) : Math.max(0, this.breath - dt * 1.5);
+    // Breath button meter: how open the mouth is; pink while breathing (no React re-render)
+    const lvl = Math.round(Math.min(1, M.avg / MOUTH_ON) * 20) / 20;
     if (lvl !== this._lvl) { this._lvl = lvl; document.documentElement.style.setProperty('--mic', lvl); }
-    if (blowing !== this._blowing) { this._blowing = blowing; document.documentElement.classList.toggle('blowing', blowing); }
+    if (breathing !== this._blowing) { this._blowing = breathing; document.documentElement.classList.toggle('blowing', breathing); }
   }
 
   // ---------- camera hand tracking: point with the index finger to write ----------
@@ -261,6 +275,7 @@ export default class FogEngine {
         // a hand seen edge-on (pinky toward the camera) scores lower, so accept it more readily
         minHandDetectionConfidence: 0.4, minHandPresenceConfidence: 0.4, minTrackingConfidence: 0.5,
       });
+      this.loadFace(V, fs);
       try { this.landmarker = await V.HandLandmarker.createFromOptions(fs, opts('GPU')); }
       catch { this.landmarker = await V.HandLandmarker.createFromOptions(fs, opts('CPU')); }
       this.trackerState = 'ready';
@@ -347,17 +362,24 @@ export default class FogEngine {
     const gl = this.gl, P = this.P, dt = Math.min(0.05, (now - this.last) / 1000);
     this.last = now; this.fps += (1 / Math.max(dt, 1e-3) - this.fps) * 0.05;
     if (this.fogBurstT > 0) this.fogBurstT -= dt;
-    this.listen(dt);
+    this.trackFace(now, dt);
     this.trackHands(now);
 
     // fog never returns on its own; it only thickens when you hold Fog, tap it, or blow (if Breath is on)
     if (this.cleanReq) { gl.bindFramebuffer(gl.FRAMEBUFFER, this.maskA.f); gl.clearColor(1, 1, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT); this.cleanReq = false; this.fogAcc = 0; }
-    const rate = (this.fogBurstT > 0 ? 3 : 0) + (this.fogHeld ? 1.4 : 0) + (this.breathOn ? this.breath * 2.2 : 0);
+    // breath: a little fog everywhere, a lot around the mouth, growing the longer the breath lasts
+    const rate = (this.fogBurstT > 0 ? 3 : 0) + (this.fogHeld ? 1.4 : 0) + this.breath * 0.35;
+    const localRate = this.breath * 2.6;
+    const rad = Math.min(0.75, 0.16 + this.breathT * 0.35);   // breath cloud radius, as a fraction of screen height
     this.fogAcc += rate * dt;
     const steps = Math.floor(this.fogAcc * 255);
-    if (steps > 0) { // linear 1/255 steps on the GPU, so it never stalls or bands
+    if (steps > 0 || localRate > 0) { // linear 1/255 steps on the GPU, so it never stalls or bands
       const dec = steps / 255; this.fogAcc -= dec;
-      this.pass(P.decay, this.maskB, u => { this.bindTex(0, this.maskA.t, u.uT); gl.uniform1f(u.uDec, dec); });
+      this.pass(P.decay, this.maskB, u => {
+        this.bindTex(0, this.maskA.t, u.uT); gl.uniform1f(u.uDec, dec);
+        gl.uniform1f(u.uLocal, localRate * dt); gl.uniform1f(u.uRad, rad); gl.uniform1f(u.uAspect, this.W / this.H);
+        gl.uniform2f(u.uMouth, this.mouth.x, 1 - this.mouth.y); gl.uniform1f(u.uSeed, (now % 1000) * 0.37);
+      });
       [this.maskA, this.maskB] = [this.maskB, this.maskA];
     }
 
@@ -441,14 +463,15 @@ export default class FogEngine {
   stopCamera() {
     if (this.recorder) this.recorder.stop();
     this.video.srcObject?.getTracks().forEach(t => t.stop()); this.micTrack?.stop();
-    this.camOn = false; this.analyser = null; this.micTrack = null; this.breathOn = false; this.resetHands();
+    this.camOn = false; this.micTrack = null; this.resetHands();
   }
   /** Hold to keep fogging (true on press, false on release). */
   setFogHeld(on) { this.fogHeld = on; if (on) this.fogBurstT = 0.7; }
   fogUp() { this.fogBurstT = 0.7; }
   clean() { this.cleanReq = true; }
-  get hasMic() { return !!this.analyser; }
-  setBreath(on) { this.actx?.resume(); this.breathOn = on && !!this.analyser; return this.breathOn; }
+  get hasMic() { return !!this.micTrack; }
+  /** Open-mouth breathing fogs the mirror (face tracking). */
+  setBreath(on) { this.breathOn = on; return on; }
 
   /** PNG of exactly what's on the mirror. */
   snapshot() { return new Promise(res => this.canvas.toBlob(res, 'image/png')); }
@@ -482,7 +505,7 @@ export default class FogEngine {
       fps: Math.round(this.fps), size: `${this.W}×${this.H}`, camera: this.camOn, mic: !!this.micTrack,
       hands: `${this.trackerState}  ${this.handTxt}`, zoom: this.zoomInfo, view: this.wide ? 'wide (whole frame)' : 'fill',
       video: this.camOn ? `${this.video.videoWidth}×${this.video.videoHeight}` : '–',
-      breath: `${this.breathOn ? 'on' : 'off'}  level ${this.micRms.toFixed(3)}  floor ${(this.noiseFloor || 0).toFixed(3)}  hiss ${this.micFlat.toFixed(2)}  ${this.blowT > 0.15 ? 'BLOWING' : ''}`,
+      breath: `${this.breathOn ? 'on' : 'off'}  face ${this.faceState}${this.mouth.seen ? '' : ' (no face)'}  mouth ${this.mouth.avg.toFixed(2)} (on>${MOUTH_ON})  ${this.breath > 0.3 ? 'BREATHING' : ''}`,
       recording: !!this.recorder, format: pickRecordingType() || '',
     };
   }

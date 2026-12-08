@@ -63,8 +63,8 @@ export default function App() {
     const tablet = isTablet();
     if (!useCamera) { showHint(tablet ? 'Wipe the fog with your finger' : 'Wipe the fog with your finger or mouse'); return; }
     const res = await engineRef.current.startCamera();
-    if (res.mic) setBreathOn(engineRef.current.setBreath(true));   // breath is on by default when there's a mic
-    if (res.camera && res.mic) showHint('Point your index finger to write · open your hand to stop · blow to fog it up', 9000);
+    if (res.camera) setBreathOn(engineRef.current.setBreath(true));   // open-mouth breath is on by default with the camera
+    if (res.camera && res.mic) showHint('Point your index finger to write · open your mouth wide and breathe “haaa” to fog it up', 9000);
     else if (res.camera) showHint('No mic, so the recording will be silent.');
     else showHint(location.protocol === 'https:' || location.hostname === 'localhost'
       ? 'Camera isn’t available here — you can still write on the fog.'
@@ -94,9 +94,9 @@ export default function App() {
 
   const toggleBreath = useCallback(() => {
     const engine = engineRef.current;
-    if (!engine?.hasMic) { showHint('Breath needs the microphone — start with the camera and allow the mic.'); return; }
+    if (!engine) return;
     const on = engine.setBreath(!breathOn); setBreathOn(on);
-    showHint(on ? 'Blow steadily on the mic (top edge of the iPad) to fog it up.' : 'Breath off.', 3500);
+    showHint(on ? 'Open your mouth wide and breathe “haaa” at the mirror to fog it up.' : 'Breath off — talk freely, the fog stays put.', 3500);
   }, [breathOn, showHint]);
 
   const toggleWide = useCallback(() => {
