@@ -104,10 +104,14 @@ export default class FogEngine {
     this.scene = makeScene();
     this.W = 0; this.H = 0; this.DPR = 1;
     this.stamps = [];
-    // Writing on fogged glass starts the reveal countdown; 1.5 s later the whole mirror wipes clear.
-    this.reveal = 'idle'; this.revealAt = 0; this.revealLeft = 0;
+    // Writing on fogged glass starts the reveal countdown; 1.5 s later the whole mirror slowly clears.
+    // Writing during the fade pauses it; it carries on 1.5 s after the last stroke.
+    this.reveal = 'idle'; this.revealAt = 0; this.revealLeft = 0; this.revealP = 0; this.revealP0 = 0; this.revealStart = 0;
     this.stampFn = (x, y, r, hard) => {
-      if (this.reveal === 'idle') { this.reveal = 'armed'; this.revealAt = performance.now() + REVEAL_DELAY; }
+      if (this.reveal === 'idle') { this.reveal = 'armed'; this.revealAt = performance.now() + REVEAL_DELAY; this.revealP0 = 0; this.revealLeft = 0; this.revealP = 0; }
+      else if (this.reveal === 'clearing' || this.reveal === 'paused') {   // writing pauses the fade
+        this.reveal = 'paused'; this.revealP0 = this.revealP; this.revealAt = performance.now() + REVEAL_DELAY;
+      }
       this.stamps.push(x * MS, y * MS, Math.min(this.maxPoint, r * 2 * MS), hard);
     };
 
@@ -401,11 +405,12 @@ export default class FogEngine {
     const steps = Math.floor(this.fogAcc * 255);
     // reveal: fog again re-arms it; writing arms it; after the delay the mirror fades clear
     // fogging again (breath / Fog button) stops a reveal in progress and re-arms it for the next message
-    if ((this.reveal === 'done' || this.reveal === 'clearing') && (this.fogHeld || this.fogBurstT > 0 || this.breath > 0.3)) this.reveal = 'idle';
-    if (this.reveal === 'armed' && now >= this.revealAt) { this.reveal = 'clearing'; this.revealLeft = 0; }
+    if ((this.reveal === 'done' || this.reveal === 'clearing' || this.reveal === 'paused') && (this.fogHeld || this.fogBurstT > 0 || this.breath > 0.3)) this.reveal = 'idle';
+    if ((this.reveal === 'armed' || this.reveal === 'paused') && now >= this.revealAt) { this.reveal = 'clearing'; this.revealStart = now; }
     let clear = 0;
     if (this.reveal === 'clearing') {   // timed by the clock, so it takes the same time on any frame rate
-      const p = Math.min(1, (now - this.revealAt) / 1000 / REVEAL_FADE), eased = p * p * (3 - 2 * p);   // gentle start and finish
+      const p = Math.min(1, this.revealP0 + (now - this.revealStart) / 1000 / REVEAL_FADE), eased = p * p * (3 - 2 * p);   // gentle start and finish
+      this.revealP = p;
       clear = Math.max(0, eased - this.revealLeft); this.revealLeft = eased;
       if (p >= 1) { this.reveal = 'done'; clear = 1; }
     }
@@ -543,6 +548,7 @@ export default class FogEngine {
       video: this.camOn ? `${this.video.videoWidth}×${this.video.videoHeight}` : '–',
       breath: `${this.breathOn ? 'on' : 'off'}  face ${this.faceState}${this.mouth.seen ? '' : ' (no face)'}  mouth ${this.mouth.avg.toFixed(2)} (on>${MOUTH_ON})  ${this.breath > 0.3 ? 'BREATHING' : ''}`,
       reveal: this.reveal === 'armed' ? `starts clearing in ${Math.max(0, (this.revealAt - performance.now()) / 1000).toFixed(1)}s`
+        : this.reveal === 'paused' ? `paused at ${Math.round(this.revealLeft * 100)}% (writing)`
         : this.reveal === 'clearing' ? `clearing ${Math.round(this.revealLeft * 100)}%` : this.reveal,
       recording: !!this.recorder, format: pickRecordingType() || '',
     };
