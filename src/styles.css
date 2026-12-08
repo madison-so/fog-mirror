@@ -8,7 +8,7 @@ body { position: fixed; inset: 0; font: 16px/1.45 Inter, system-ui, sans-serif; 
 .cam { position: fixed; left: 0; top: 0; width: 2px; height: 2px; opacity: 0; pointer-events: none; }
 .gl-error { padding: 24px; }
 
-/* pinch cursor: an HTML overlay, never part of the recording */
+/* fingertip cursor: an HTML overlay, never part of the recording */
 .cursor { position: fixed; left: 0; top: 0; width: 26px; height: 26px; margin: -13px 0 0 -13px; border-radius: 50%;
   border: 2px solid rgba(255,255,255,.9); box-shadow: 0 0 0 1px rgba(0,0,0,.15), 0 2px 8px rgba(0,0,0,.2);
   pointer-events: none; opacity: 0; transition: opacity .2s, background .12s, width .12s, height .12s, margin .12s; will-change: transform; z-index: 2; }

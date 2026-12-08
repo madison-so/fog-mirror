@@ -64,7 +64,7 @@ export default function App() {
     if (!useCamera) { showHint(tablet ? 'Wipe the fog with your finger' : 'Wipe the fog with your finger or mouse'); return; }
     const res = await engineRef.current.startCamera();
     if (res.mic) setBreathOn(engineRef.current.setBreath(true));   // breath is on by default when there's a mic
-    if (res.camera && res.mic) showHint('Hold your hand like a pen, pinky side to the camera, and pinch thumb and index to write · blow to fog it up', 9000);
+    if (res.camera && res.mic) showHint('Point your index finger to write · open your hand to stop · blow to fog it up', 9000);
     else if (res.camera) showHint('No mic, so the recording will be silent.');
     else showHint(location.protocol === 'https:' || location.hostname === 'localhost'
       ? 'Camera isn’t available here — you can still write on the fog.'
@@ -127,7 +127,7 @@ export default function App() {
 
   return (
     <div className={recording ? 'app rec' : 'app'}>
-      <canvas ref={canvasRef} className="mirror" aria-label="Fog mirror. Pinch your thumb and index finger in front of the camera to wipe the fog." />
+      <canvas ref={canvasRef} className="mirror" aria-label="Fog mirror. Point your index finger at the camera to write on the fog." />
       <div ref={cursorA} className="cursor" aria-hidden="true" />
       <div ref={cursorB} className="cursor" aria-hidden="true" />
       <video ref={videoRef} className="cam" playsInline muted autoPlay />
