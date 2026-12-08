@@ -7,7 +7,7 @@ const MS = 0.5;      // mask resolution relative to the canvas
 const PEN = 9.2;     // base line width for touch / mouse, CSS px
 const AIR = 14;      // base line width for finger drawing, CSS px
 const WIPE_MIN = 34;  // smallest knock-wipe radius, CSS px (it grows with the hand's size on camera)
-const REVEAL_DELAY = 1000, REVEAL_FADE = 7;     // 1 s after the last stroke, the mirror slowly clears over ~7 s
+const REVEAL_DELAY = 1000, REVEAL_FADE = 4;     // 1 s after the last stroke the mirror starts clearing; fully clear 5 s after it
 // "Pointing" = index finger straight while the other fingers are curled. Straightness is the cosine of the
 // bend at the finger's middle joint (1 = perfectly straight). Hysteresis: start above ON, stop below OFF.
 const IDX_ON = 0.82, IDX_OFF = 0.6, CURL = 0.45;
@@ -410,7 +410,7 @@ export default class FogEngine {
     if ((this.reveal === 'armed' || this.reveal === 'paused') && now >= this.revealAt) { this.reveal = 'clearing'; this.revealStart = now; }
     let clear = 0;
     if (this.reveal === 'clearing') {   // timed by the clock, so it takes the same time on any frame rate
-      const p = Math.min(1, this.revealP0 + (now - this.revealStart) / 1000 / REVEAL_FADE), eased = p * p * (3 - 2 * p);   // gentle start and finish
+      const p = Math.min(1, this.revealP0 + (now - this.revealStart) / 1000 / REVEAL_FADE), eased = 1 - Math.pow(1 - p, 1.8);   // clears a little faster at first, then tapers off
       this.revealP = p;
       clear = Math.max(0, eased - this.revealLeft); this.revealLeft = eased;
       if (p >= 1) { this.reveal = 'done'; clear = 1; }
