@@ -112,7 +112,7 @@ export default function StartScreen({ onStart, onNoCamera }) {
         <div className="kicker">Breathe &nbsp;·&nbsp; Write &nbsp;·&nbsp; Fade</div>
         <h1>Fog <em>Mirror</em></h1>
         <div className="script">signing off</div>
-        <p className="how">Breathe “haaa” to steam up the glass, point a finger to write, then record. Only the mirror is filmed.</p>
+        <p className="how">Breathe “haaa” to steam up the glass, point a finger to write, knock-wipe with a fist, then record. Only the mirror is filmed.</p>
         <button className="go" type="button" onClick={onStart}>Begin</button>
         <div className="alt"><button type="button" onClick={onNoCamera}>or just write on the fog</button></div>
         <p className="note">Uses your camera and microphone</p>

@@ -12,6 +12,7 @@ body { position: fixed; inset: 0; font: 16px/1.45 Inter, system-ui, sans-serif; 
 .cursor { position: fixed; left: 0; top: 0; width: 26px; height: 26px; margin: -13px 0 0 -13px; border-radius: 50%;
   border: 2px solid rgba(255,255,255,.9); box-shadow: 0 0 0 1px rgba(0,0,0,.15), 0 2px 8px rgba(0,0,0,.2);
   pointer-events: none; opacity: 0; transition: opacity .2s, background .12s, width .12s, height .12s, margin .12s; will-change: transform; z-index: 2; }
+.cursor.wipe { border-width: .6px; background: rgba(255,255,255,.12); transition: opacity .2s; }
 .cursor.pinch { width: 14px; height: 14px; margin: -7px 0 0 -7px; background: var(--pink); border-color: #fff; }
 .hint { position: fixed; top: max(16px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100vw - 32px);
   text-align: center; font-size: 14px; color: rgba(255,255,255,.96); text-shadow: 0 1px 6px rgba(0,0,0,.45); pointer-events: none; transition: opacity .5s; }

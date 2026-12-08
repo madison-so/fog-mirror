@@ -6,7 +6,8 @@ import { QUAD_VS, SH, STAMP_VS, STAMP_FS } from './shaders.js';
 const MS = 0.5;      // mask resolution relative to the canvas
 const PEN = 9.2;     // base line width for touch / mouse, CSS px
 const AIR = 14;      // base line width for finger drawing, CSS px
-const REVEAL_DELAY = 1500, REVEAL_FADE = 10;    // 1.5 s after writing starts, the mirror very slowly clears over ~10 s
+const WIPE_MIN = 34;  // smallest knock-wipe radius, CSS px (it grows with the hand's size on camera)
+const REVEAL_DELAY = 1500, REVEAL_FADE = 15;    // 1.5 s after writing starts, the mirror very slowly clears over ~15 s
 // "Pointing" = index finger straight while the other fingers are curled. Straightness is the cosine of the
 // bend at the finger's middle joint (1 = perfectly straight). Hysteresis: start above ON, stop below OFF.
 const IDX_ON = 0.82, IDX_OFF = 0.6, CURL = 0.45;
@@ -289,10 +290,10 @@ export default class FogEngine {
     } catch { this.trackerState = 'failed'; }
   }
   newSlot() {
-    return { fx: new OneEuro(0.9, 0.025), fy: new OneEuro(0.9, 0.025), s: new Stroker(this.stampFn), pinched: false, conf: 0, rel: 0, q: [],
-      palm: null, v: 0, last: null, miss: 0, x: 0, y: 0 };
+    return { fx: new OneEuro(0.9, 0.025), fy: new OneEuro(0.9, 0.025), kx: new OneEuro(0.9, 0.02), ky: new OneEuro(0.9, 0.02), kr: 0,
+      s: new Stroker(this.stampFn), mode: 'none', pend: 'none', conf: 0, rel: 0, q: [], palm: null, v: 0, last: null, miss: 0, x: 0, y: 0 };
   }
-  endStroke(h) { h.q.length = 0; h.s.reset(); }   // drop held-back samples: that's the release flick
+  endStroke(h) { h.q.length = 0; h.s.reset(); }   // drop held-back samples: that's the release flick (or the fist opening)
   hideCursor(i) { const el = this.cursors[i]; if (el) el.style.opacity = 0; }
   resetHands() { this.slots.forEach((h, i) => { if (h) this.endStroke(h); this.slots[i] = null; this.hideCursor(i); }); }
   trackHands(now) {
@@ -314,7 +315,12 @@ export default class FogEngine {
       const idx = straight(5, 6, 8);
       const curled = [straight(9, 10, 12), straight(13, 14, 16), straight(17, 18, 20)].filter(c => c < CURL).length;
       const pt = toScreen(L[8].x, L[8].y);   // the index fingertip
-      return { palm, idx, curled, pt };
+      // Knocking fist: every finger curled, index included. Wipes along the knuckles.
+      const fist = idx < CURL && curled >= 3;
+      const knuck = toScreen((L[5].x + L[9].x + L[13].x + L[17].x) / 4, (L[5].y + L[9].y + L[13].y + L[17].y) / 4);
+      const k5 = toScreen(L[5].x, L[5].y), k17 = toScreen(L[17].x, L[17].y);
+      const span = Math.hypot(k5[0] - k17[0], k5[1] - k17[1]);   // knuckle width on screen
+      return { palm, idx, curled, pt, fist, knuck, span };
     });
     // Keep each hand in the same slot by matching palm positions to last frame (so two hands never swap).
     const used = new Set(), next = [null, null];
@@ -340,26 +346,39 @@ export default class FogEngine {
       }
       const [h, f] = next[si]; h.miss = 0; h.palm = f.palm; this.slots[si] = h;
       const x = h.fx.f(f.pt[0], t), y = h.fy.f(f.pt[1], t);
+      const kx = h.kx.f(f.knuck[0], t), ky = h.ky.f(f.knuck[1], t);
       if (h.last) { const sp = Math.hypot(x - h.last.x, y - h.last.y) / this.DPR / Math.max(0.01, t - h.last.t); h.v += (sp - h.v) * 0.3; }
       h.last = { x, y, t }; h.x = x; h.y = y;
-      // pen down: index straight + at least two other fingers curled. Pen up: index bends, or the hand opens.
-      const down = f.idx > IDX_ON && f.curled >= 2;
-      const up = f.idx < IDX_OFF || f.curled === 0;
+      const wr = Math.max(WIPE_MIN * this.DPR, f.span * 0.95);
+      h.kr = h.kr ? h.kr + (wr - h.kr) * 0.25 : wr;                 // smoothed wipe radius
+
+      // What does the hand want? fist = wide wipe, pointing = write, otherwise nothing.
+      let want = 'none';
+      if (f.fist || (h.mode === 'wipe' && f.idx < 0.55 && f.curled >= 2)) want = 'wipe';
+      else if ((f.idx > IDX_ON && f.curled >= 2) || (h.mode === 'write' && !(f.idx < IDX_OFF || f.curled === 0))) want = 'write';
+
       const ink = () => {
-        h.q.push({ x, y, r: AIR * this.DPR * Math.max(0.7, Math.min(1.15, 1.12 - h.v / 2500)), h: 0.5 });
+        h.q.push(h.mode === 'wipe'
+          ? { x: kx, y: ky, r: h.kr, h: 0.25 }
+          : { x, y, r: AIR * this.DPR * Math.max(0.7, Math.min(1.15, 1.12 - h.v / 2500)), h: 0.5 });
         while (h.q.length > LAG) h.s.add(h.q.shift());
       };
-      if (!h.pinched) {
-        if (down) { if (++h.conf >= CONFIRM) { h.pinched = true; h.rel = 0; ink(); } }
-        else h.conf = 0;
-      } else if (up) {
-        if (++h.rel >= RELEASE) { this.endStroke(h); h.pinched = false; h.conf = 0; h.rel = 0; }   // drops the release frames too
+      if (want === h.mode) { h.rel = 0; h.conf = 0; if (h.mode !== 'none') ink(); }
+      else if (h.mode === 'none') {                                   // starting: hold the pose CONFIRM frames
+        if (want === h.pend) h.conf++; else { h.pend = want; h.conf = 1; }
+        if (h.conf >= CONFIRM) { h.mode = want; h.rel = 0; h.conf = 0; ink(); }
+      } else {                                                        // stopping: RELEASE frames, then drop the tail
+        if (++h.rel >= RELEASE) { this.endStroke(h); h.mode = 'none'; h.rel = 0; h.pend = want; h.conf = want === 'none' ? 0 : 1; }
         else ink();
-      } else { h.rel = 0; ink(); }
+      }
       // cursor: an HTML ring over the canvas, so it never shows up in recordings
       const el = this.cursors[si];
-      if (el) { el.style.opacity = 1; el.style.transform = `translate(${x / this.DPR}px, ${y / this.DPR}px)`; el.classList.toggle('pinch', h.pinched); }
-      txt.push(`${si + 1}: index ${f.idx.toFixed(2)} curled ${f.curled}/3 ${h.pinched ? 'WRITING' : 'up'}`);
+      if (el) {
+        const wiping = h.mode === 'wipe', cxp = (wiping ? kx : x) / this.DPR, cyp = (wiping ? ky : y) / this.DPR;
+        el.style.opacity = 1; el.classList.toggle('pinch', h.mode === 'write'); el.classList.toggle('wipe', wiping);
+        el.style.transform = `translate(${cxp}px, ${cyp}px)` + (wiping ? ` scale(${(h.kr * 2 / this.DPR / 26).toFixed(2)})` : '');
+      }
+      txt.push(`${si + 1}: index ${f.idx.toFixed(2)} curled ${f.curled}/3 ${h.mode === 'wipe' ? 'WIPING' : h.mode === 'write' ? 'WRITING' : 'up'}`);
     }
     this.handTxt = txt.join('   ') || 'no hands';
   }
