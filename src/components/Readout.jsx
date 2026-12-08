@@ -17,6 +17,7 @@ video    ${info.video}  zoom ${info.zoom}
 view     ${info.view}
 hands    ${info.hands}
 breath   ${info.breath}
+reveal   ${info.reveal}
 record   ${info.recording ? 'on' : 'off'}  ${info.format}`}</pre>
   );
 }

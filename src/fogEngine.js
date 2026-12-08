@@ -4,8 +4,9 @@
 import { QUAD_VS, SH, STAMP_VS, STAMP_FS } from './shaders.js';
 
 const MS = 0.5;      // mask resolution relative to the canvas
-const PEN = 4.6;     // base line width for touch / mouse, CSS px
-const AIR = 7;       // base line width for finger drawing, CSS px
+const PEN = 9.2;     // base line width for touch / mouse, CSS px
+const AIR = 14;      // base line width for finger drawing, CSS px
+const REVEAL_DELAY = 1500, REVEAL_FADE = 0.8;   // whole mirror clears 1.5 s after writing starts, over 0.8 s
 // "Pointing" = index finger straight while the other fingers are curled. Straightness is the cosine of the
 // bend at the finger's middle joint (1 = perfectly straight). Hysteresis: start above ON, stop below OFF.
 const IDX_ON = 0.82, IDX_OFF = 0.6, CURL = 0.45;
@@ -102,7 +103,12 @@ export default class FogEngine {
     this.scene = makeScene();
     this.W = 0; this.H = 0; this.DPR = 1;
     this.stamps = [];
-    this.stampFn = (x, y, r, hard) => this.stamps.push(x * MS, y * MS, Math.min(this.maxPoint, r * 2 * MS), hard);
+    // Writing on fogged glass starts the reveal countdown; 1.5 s later the whole mirror wipes clear.
+    this.reveal = 'idle'; this.revealAt = 0; this.revealLeft = 0;
+    this.stampFn = (x, y, r, hard) => {
+      if (this.reveal === 'idle') { this.reveal = 'armed'; this.revealAt = performance.now() + REVEAL_DELAY; }
+      this.stamps.push(x * MS, y * MS, Math.min(this.maxPoint, r * 2 * MS), hard);
+    };
 
     // state
     this.camOn = false; this.srcDirty = true;
@@ -171,7 +177,7 @@ export default class FogEngine {
     const old = this.maskA; this.MW = Math.round(W * MS); this.MH = Math.round(H * MS);
     this.maskA = this.newFbo(this.MW, this.MH); this.maskB = this.newFbo(this.MW, this.MH);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.maskA.f); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
-    if (old) this.pass(this.P.decay, this.maskA, u => { this.bindTex(0, old.t, u.uT); gl.uniform1f(u.uDec, 0); gl.uniform1f(u.uLocal, 0); });
+    if (old) this.pass(this.P.decay, this.maskA, u => { this.bindTex(0, old.t, u.uT); gl.uniform1f(u.uDec, 0); gl.uniform1f(u.uLocal, 0); gl.uniform1f(u.uClear, 0); });
     this.blurA = this.newFbo(Math.max(8, Math.round(W / 6)), Math.max(8, Math.round(H / 6))); this.blurB = this.newFbo(this.blurA.w, this.blurA.h);
     this.buildDrops(); this.srcDirty = true;
   }
@@ -366,19 +372,28 @@ export default class FogEngine {
     this.trackHands(now);
 
     // fog never returns on its own; it only thickens when you hold Fog, tap it, or blow (if Breath is on)
-    if (this.cleanReq) { gl.bindFramebuffer(gl.FRAMEBUFFER, this.maskA.f); gl.clearColor(1, 1, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT); this.cleanReq = false; this.fogAcc = 0; }
+    if (this.cleanReq) { gl.bindFramebuffer(gl.FRAMEBUFFER, this.maskA.f); gl.clearColor(1, 1, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT); this.cleanReq = false; this.fogAcc = 0; this.reveal = 'done'; }
     // breath: a little fog everywhere, a lot around the mouth, growing the longer the breath lasts
     const rate = (this.fogBurstT > 0 ? 3 : 0) + (this.fogHeld ? 1.4 : 0) + this.breath * 0.35;
     const localRate = this.breath * 2.6;
     const rad = Math.min(0.75, 0.16 + this.breathT * 0.35);   // breath cloud radius, as a fraction of screen height
     this.fogAcc += rate * dt;
     const steps = Math.floor(this.fogAcc * 255);
-    if (steps > 0 || localRate > 0) { // linear 1/255 steps on the GPU, so it never stalls or bands
+    // reveal: fog again re-arms it; writing arms it; after the delay the mirror fades clear
+    if (this.reveal === 'done' && (this.fogHeld || this.fogBurstT > 0 || this.breath > 0.3)) this.reveal = 'idle';
+    if (this.reveal === 'armed' && now >= this.revealAt) { this.reveal = 'clearing'; this.revealLeft = 0; }
+    let clear = 0;
+    if (this.reveal === 'clearing') {   // timed by the clock, so it takes 0.8 s even on a slow frame rate
+      const p = Math.min(1, (now - this.revealAt) / 1000 / REVEAL_FADE), eased = p * p * (3 - 2 * p);
+      clear = Math.max(0, eased - this.revealLeft); this.revealLeft = eased;
+      if (p >= 1) { this.reveal = 'done'; clear = 1; }
+    }
+    if (steps > 0 || localRate > 0 || clear > 0) { // linear 1/255 steps on the GPU, so it never stalls or bands
       const dec = steps / 255; this.fogAcc -= dec;
       this.pass(P.decay, this.maskB, u => {
         this.bindTex(0, this.maskA.t, u.uT); gl.uniform1f(u.uDec, dec);
         gl.uniform1f(u.uLocal, localRate * dt); gl.uniform1f(u.uRad, rad); gl.uniform1f(u.uAspect, this.W / this.H);
-        gl.uniform2f(u.uMouth, this.mouth.x, 1 - this.mouth.y); gl.uniform1f(u.uSeed, (now % 1000) * 0.37);
+        gl.uniform2f(u.uMouth, this.mouth.x, 1 - this.mouth.y); gl.uniform1f(u.uSeed, (now % 1000) * 0.37); gl.uniform1f(u.uClear, clear);
       });
       [this.maskA, this.maskB] = [this.maskB, this.maskA];
     }
@@ -506,6 +521,7 @@ export default class FogEngine {
       hands: `${this.trackerState}  ${this.handTxt}`, zoom: this.zoomInfo, view: this.wide ? 'wide (whole frame)' : 'fill',
       video: this.camOn ? `${this.video.videoWidth}×${this.video.videoHeight}` : '–',
       breath: `${this.breathOn ? 'on' : 'off'}  face ${this.faceState}${this.mouth.seen ? '' : ' (no face)'}  mouth ${this.mouth.avg.toFixed(2)} (on>${MOUTH_ON})  ${this.breath > 0.3 ? 'BREATHING' : ''}`,
+      reveal: this.reveal === 'armed' ? `clears in ${Math.max(0, (this.revealAt - performance.now()) / 1000).toFixed(1)}s` : this.reveal,
       recording: !!this.recorder, format: pickRecordingType() || '',
     };
   }
