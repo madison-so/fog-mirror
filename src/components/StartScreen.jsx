@@ -9,7 +9,7 @@ export default function StartScreen({ onStart, onNoCamera }) {
       <div>
         <h1>Fog Mirror</h1>
         <div className="script">signing off</div>
-        <p>Uses your camera and microphone. Move your Apple Pencil just above the glass, or hold it up to the camera, to clear the fog. Then record it. Only the mirror ends up in the video.</p>
+        <p>Uses your camera and microphone. Pinch your thumb and index finger in front of the camera to wipe the fog, blow on the mic to fog it back up, then record it. Only the mirror ends up in the video.</p>
         <button className="go" type="button" onClick={onStart}>Start</button>
         <div className="alt">No camera? <button type="button" onClick={onNoCamera}>Just write on the fog</button></div>
       </div>
