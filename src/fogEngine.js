@@ -6,10 +6,11 @@ import { QUAD_VS, SH, STAMP_VS, STAMP_FS } from './shaders.js';
 const MS = 0.5;      // mask resolution relative to the canvas
 const PEN = 4.6;     // base line width for touch / mouse, CSS px
 const AIR = 7;       // base line width for pinch drawing, CSS px
-// Pinch thresholds in real-world metres between thumb tip and index tip (hysteresis: start < close, end > open)
-const PINCH_CLOSE = 0.032, PINCH_OPEN = 0.052;
+// Pinch is calibrated per person (see trackHands); these are the outer limits, in real-world metres.
+const CLOSE_MIN = 0.024, CLOSE_MAX = 0.05, OPEN_MAX = 0.078;
 const CONFIRM = 2;   // frames a pinch must hold before ink starts (ignores accidental touches)
-const LAG = 3;       // samples held back, so the flick when you let go can be dropped (no hooks/tails)
+const RELEASE = 2;   // frames it must stay open before the stroke ends (rides out side-view jitter)
+const LAG = 3;       // samples held back, so the flick when you let go can be dropped (no hooks/tails); must be > RELEASE
 
 const mk = (w, h) => { const c = document.createElement('canvas'); c.width = Math.max(1, w | 0); c.height = Math.max(1, h | 0); return c; };
 const cover = (sw, sh, w, h) => { const r = Math.max(w / sw, h / sh), cw = w / r, ch = h / r; return [(sw - cw) / 2, (sh - ch) / 2, cw, ch]; };
@@ -109,6 +110,7 @@ export default class FogEngine {
     this.ptrs = new Map();
     // camera hand tracking
     this.landmarker = null; this.trackerState = 'off'; this.lastVT = -1; this.slots = [null, null]; this.handTxt = '–';
+    this.cal = { lo: null, hi: null };   // learned pinched / open distances for this person
     this.cursors = opts.cursors || [];
     this.dispCrop = [0, 0, 1, 1];
     this.fps = 60; this.last = performance.now();
@@ -256,7 +258,8 @@ export default class FogEngine {
       const fs = await V.FilesetResolver.forVisionTasks(`${MP}/wasm`);
       const opts = d => ({
         baseOptions: { modelAssetPath: HAND_MODEL, delegate: d }, runningMode: 'VIDEO', numHands: 2,
-        minHandDetectionConfidence: 0.55, minHandPresenceConfidence: 0.55, minTrackingConfidence: 0.6,
+        // a hand seen edge-on (pinky toward the camera) scores lower, so accept it more readily
+        minHandDetectionConfidence: 0.4, minHandPresenceConfidence: 0.4, minTrackingConfidence: 0.5,
       });
       try { this.landmarker = await V.HandLandmarker.createFromOptions(fs, opts('GPU')); }
       catch { this.landmarker = await V.HandLandmarker.createFromOptions(fs, opts('CPU')); }
@@ -264,7 +267,7 @@ export default class FogEngine {
     } catch { this.trackerState = 'failed'; }
   }
   newSlot() {
-    return { fx: new OneEuro(1.2, 0.02), fy: new OneEuro(1.2, 0.02), s: new Stroker(this.stampFn), pinched: false, conf: 0, q: [],
+    return { fx: new OneEuro(0.9, 0.025), fy: new OneEuro(0.9, 0.025), s: new Stroker(this.stampFn), pinched: false, conf: 0, rel: 0, q: [],
       palm: null, v: 0, last: null, miss: 0, x: 0, y: 0, d: 0 };
   }
   endStroke(h) { h.q.length = 0; h.s.reset(); }   // drop held-back samples: that's the release flick
@@ -280,12 +283,16 @@ export default class FogEngine {
     const found = (res.landmarks || []).map((L, i) => {
       const palm = toScreen((L[0].x + L[5].x + L[9].x + L[13].x + L[17].x) / 5, (L[0].y + L[5].y + L[9].y + L[13].y + L[17].y) / 5);
       // Pinch distance in real-world metres (independent of how close the hand is or how it's angled).
+      // In a pen grip seen from the side, the thumb pad often meets the index finger just behind the tip,
+      // so count thumb tip to index tip, thumb tip to the index's last joint, and thumb joint to index tip.
       const Wl = res.worldLandmarks?.[i];
       let d;
-      if (Wl) d = Math.hypot(Wl[4].x - Wl[8].x, Wl[4].y - Wl[8].y, Wl[4].z - Wl[8].z);
-      else { // fallback: 2D distance relative to palm size, scaled to roughly match metres
-        const D = (a, b) => Math.hypot((L[a].x - L[b].x) * vw, (L[a].y - L[b].y) * vh);
-        d = (D(4, 8) / (D(0, 9) || 1)) * 0.09;
+      if (Wl) {
+        const D3 = (a, b) => Math.hypot(Wl[a].x - Wl[b].x, Wl[a].y - Wl[b].y, Wl[a].z - Wl[b].z);
+        d = Math.min(D3(4, 8), D3(4, 7) * 1.15, D3(3, 8) * 1.25);
+      } else { // fallback: 2D distance relative to palm size, scaled to roughly match metres
+        const D = (a, b) => Math.hypot((L[a].x - L[b].x) * vw, (L[a].y - L[b].y) * vh), hs = D(0, 9) || 1;
+        d = (Math.min(D(4, 8), D(4, 7) * 1.15) / hs) * 0.09;
       }
       const pt = toScreen((L[4].x + L[8].x) / 2, (L[4].y + L[8].y) / 2);   // exactly where thumb and index meet
       return { palm, d, pt };
@@ -316,19 +323,30 @@ export default class FogEngine {
       const x = h.fx.f(f.pt[0], t), y = h.fy.f(f.pt[1], t);
       if (h.last) { const sp = Math.hypot(x - h.last.x, y - h.last.y) / this.DPR / Math.max(0.01, t - h.last.t); h.v += (sp - h.v) * 0.3; }
       h.last = { x, y, t }; h.x = x; h.y = y;
-      const closed = h.pinched ? f.d < PINCH_OPEN : f.d < PINCH_CLOSE;
-      if (closed) {
-        h.conf++;
-        if (h.conf >= CONFIRM) {
-          h.pinched = true;
-          h.q.push({ x, y, r: AIR * this.DPR * Math.max(0.7, Math.min(1.15, 1.12 - h.v / 2500)), h: 0.5 });
-          while (h.q.length > LAG) h.s.add(h.q.shift());
-        }
-      } else { if (h.pinched) this.endStroke(h); h.pinched = false; h.conf = 0; }
+      // Auto-calibrate: follow this person's pinched (low) and open (high) distances.
+      const c = this.cal;
+      if (c.lo == null) { c.lo = Math.min(f.d, 0.03); c.hi = Math.max(f.d, 0.07); }
+      c.lo += (f.d - c.lo) * (f.d < c.lo ? 0.4 : 0.004);
+      c.hi += (f.d - c.hi) * (f.d > c.hi ? 0.4 : 0.004);
+      const span = Math.max(0.03, c.hi - c.lo);
+      const closeT = Math.min(CLOSE_MAX, Math.max(CLOSE_MIN, c.lo + span * 0.3));
+      const openT = Math.min(OPEN_MAX, Math.max(closeT + 0.012, c.lo + span * 0.55));
+      const ink = () => {
+        h.q.push({ x, y, r: AIR * this.DPR * Math.max(0.7, Math.min(1.15, 1.12 - h.v / 2500)), h: 0.5 });
+        while (h.q.length > LAG) h.s.add(h.q.shift());
+      };
+      if (!h.pinched) {
+        if (f.d < closeT) { if (++h.conf >= CONFIRM) { h.pinched = true; h.rel = 0; ink(); } }
+        else h.conf = 0;
+      } else if (f.d > openT) {
+        if (++h.rel >= RELEASE) { this.endStroke(h); h.pinched = false; h.conf = 0; h.rel = 0; }   // drops the release frames too
+        else ink();
+      } else { h.rel = 0; ink(); }
+      h.closeT = closeT; h.openT = openT;
       // cursor: an HTML ring over the canvas, so it never shows up in recordings
       const el = this.cursors[si];
       if (el) { el.style.opacity = 1; el.style.transform = `translate(${x / this.DPR}px, ${y / this.DPR}px)`; el.classList.toggle('pinch', h.pinched); }
-      txt.push(`${si + 1}: ${(f.d * 100).toFixed(1)}cm ${h.pinched ? 'PINCH' : 'open'}`);
+      txt.push(`${si + 1}: ${(f.d * 100).toFixed(1)}cm ${h.pinched ? 'PINCH' : 'open'} (on<${(h.closeT * 100).toFixed(1)} off>${(h.openT * 100).toFixed(1)})`);
     }
     this.handTxt = txt.join('   ') || 'no hands';
   }

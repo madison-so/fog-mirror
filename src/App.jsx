@@ -64,7 +64,7 @@ export default function App() {
     if (!useCamera) { showHint(tablet ? 'Wipe the fog with your finger' : 'Wipe the fog with your finger or mouse'); return; }
     const res = await engineRef.current.startCamera();
     if (res.mic) setBreathOn(engineRef.current.setBreath(true));   // breath is on by default when there's a mic
-    if (res.camera && res.mic) showHint('Pinch your thumb and index finger in front of the camera to wipe · blow to fog it up', 8000);
+    if (res.camera && res.mic) showHint('Hold your hand like a pen, pinky side to the camera, and pinch thumb and index to write · blow to fog it up', 9000);
     else if (res.camera) showHint('No mic, so the recording will be silent.');
     else showHint(location.protocol === 'https:' || location.hostname === 'localhost'
       ? 'Camera isn’t available here — you can still write on the fog.'
