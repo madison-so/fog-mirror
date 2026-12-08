@@ -15,7 +15,8 @@ size     ${info.size}
 camera   ${info.camera ? 'on' : 'off'}  mic ${info.mic ? 'on' : 'off'}
 video    ${info.video}  zoom ${info.zoom}
 view     ${info.view}
-pencil   ${info.pencil ? 'yes (fingers ignored)' : 'not yet'}
+pencil   ${info.pencil ? 'yes (fingers ignored)' : 'not yet'}  hover ${info.hover}
+air      ${info.air}
 breath   ${info.breath}
 record   ${info.recording ? 'on' : 'off'}  ${info.format}`}</pre>
   );

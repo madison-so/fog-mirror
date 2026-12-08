@@ -33,6 +33,22 @@ class Stroker {
   }
 }
 
+// One Euro filter: removes camera-tracking jitter when moving slowly, stays responsive when moving fast.
+class OneEuro {
+  constructor(minCut = 1.4, beta = 0.012, dCut = 1) { Object.assign(this, { minCut, beta, dCut, x: null, dx: 0, t: 0 }); }
+  a(c, dt) { const tau = 1 / (2 * Math.PI * c); return 1 / (1 + tau / dt); }
+  f(v, t) {
+    if (this.x === null) { this.x = v; this.t = t; return v; }
+    const dt = Math.max(1e-3, t - this.t); this.t = t;
+    this.dx += this.a(this.dCut, dt) * ((v - this.x) / dt - this.dx);
+    this.x += this.a(this.minCut + this.beta * Math.abs(this.dx), dt) * (v - this.x); return this.x;
+  }
+  reset() { this.x = null; this.dx = 0; }
+}
+
+const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const HAND_MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+
 function makeScene() { // a warm bathroom shown when there's no camera
   const c = mk(1280, 800), x = c.getContext('2d');
   let g = x.createLinearGradient(0, 0, 0, 800); g.addColorStop(0, '#e9c9a8'); g.addColorStop(1, '#c99b78'); x.fillStyle = g; x.fillRect(0, 0, 1280, 800);
@@ -86,6 +102,10 @@ export default class FogEngine {
     this.actx = null; this.analyser = null; this.micTrack = null;
     this.recorder = null; this.recStart = 0;
     this.ptrs = new Map(); this.pencilSeen = false;
+    // Pencil hover (no touch) and camera "air" tracking
+    this.hoverS = null; this.hoverT = 0; this.hoverLast = null; this.hoverV = 0; this.hoverSeen = false; this.penNearT = -1e9;
+    this.airOn = true; this.landmarker = null; this.trackerState = 'off'; this.lastVT = -1; this.hands = {}; this.handTxt = '–';
+    this.dispCrop = [0, 0, 1, 1];
     this.fps = 60; this.last = performance.now();
 
     this.bindInput();
@@ -160,6 +180,7 @@ export default class FogEngine {
     const c = this.canvas;
     this.onDown = e => {
       e.preventDefault();
+      if (e.pointerType === 'pen') { this.endHover(); this.penNearT = performance.now(); }
       if (e.pointerType === 'pen' && !this.pencilSeen) {
         this.pencilSeen = true;
         for (const [id, st] of this.ptrs) if (st.type === 'touch') { st.s.reset(); this.ptrs.delete(id); }
@@ -171,17 +192,36 @@ export default class FogEngine {
       this.pointerAt(e, e);
     };
     this.onMove = e => {
-      if (!this.ptrs.has(e.pointerId)) return;
+      if (!this.ptrs.has(e.pointerId)) {
+        if (e.pointerType === 'pen' && e.buttons === 0) this.hoverAt(e);   // Pencil hovering above the glass
+        return;
+      }
       const evs = (e.getCoalescedEvents && e.getCoalescedEvents()) || [];
       for (const ce of (evs.length ? evs : [e])) this.pointerAt(e, ce);
     };
     this.onUp = e => { const st = this.ptrs.get(e.pointerId); if (st) st.s.reset(); this.ptrs.delete(e.pointerId); };
+    this.onLeave = e => { if (e.pointerType === 'pen') this.endHover(); };
+    c.addEventListener('pointerleave', this.onLeave);
     this.onGesture = e => e.preventDefault();
     c.addEventListener('pointerdown', this.onDown); c.addEventListener('pointermove', this.onMove);
     c.addEventListener('pointerup', this.onUp); c.addEventListener('pointercancel', this.onUp);
     document.addEventListener('gesturestart', this.onGesture);
   }
+  hoverAt(e) {
+    const D = this.DPR, now = performance.now(), evs = (e.getCoalescedEvents && e.getCoalescedEvents()) || [];
+    if (!this.hoverS) { this.hoverS = new Stroker(this.stampFn); this.hoverLast = null; }
+    this.hoverSeen = true; this.pencilSeen = true; this.hoverT = now; this.penNearT = now;
+    for (const ce of (evs.length ? evs : [e])) {
+      const x = ce.clientX * D, y = ce.clientY * D, t = (ce.timeStamp || now) / 1000, L = this.hoverLast;
+      const sp = L ? Math.hypot(x - L.x, y - L.y) / D / Math.max(0.004, t - L.t) : 0;
+      this.hoverV += (sp - this.hoverV) * 0.2; this.hoverLast = { x, y, t };
+      this.hoverS.add({ x, y, r: PEN * 1.25 * D * Math.max(0.75, Math.min(1.15, 1.12 - this.hoverV / 3000)), h: 0.5 });
+    }
+  }
+  endHover() { if (this.hoverS) { this.hoverS.reset(); this.hoverS = null; } }
+
   pointerAt(e, ce) {
+    this.penNearT = performance.now();
     const st = this.ptrs.get(e.pointerId), D = this.DPR, x = ce.clientX * D, y = ce.clientY * D, t = (ce.timeStamp || performance.now()) / 1000;
     const speed = st.last ? Math.hypot(x - st.last.x, y - st.last.y) / D / Math.max(0.004, t - st.last.t) : 0;
     st.v = st.v == null ? speed : st.v + (speed - st.v) * 0.2; st.last = { x, y, t };
@@ -228,12 +268,54 @@ export default class FogEngine {
     if (blowing !== this._blowing) { this._blowing = blowing; document.documentElement.classList.toggle('blowing', blowing); }
   }
 
+  // ---------- camera tracking: the hand holding the pencil ----------
+  async loadTracker() {
+    if (this.landmarker || this.trackerState === 'loading') return;
+    this.trackerState = 'loading';
+    try {
+      const V = await import(/* @vite-ignore */ `${MP}/vision_bundle.mjs`);
+      const fs = await V.FilesetResolver.forVisionTasks(`${MP}/wasm`);
+      const opts = d => ({ baseOptions: { modelAssetPath: HAND_MODEL, delegate: d }, runningMode: 'VIDEO', numHands: 2, minHandDetectionConfidence: 0.6, minTrackingConfidence: 0.5 });
+      try { this.landmarker = await V.HandLandmarker.createFromOptions(fs, opts('GPU')); }
+      catch { this.landmarker = await V.HandLandmarker.createFromOptions(fs, opts('CPU')); }
+      this.trackerState = 'ready';
+    } catch { this.trackerState = 'failed'; }
+  }
+  resetHands() { for (const k in this.hands) { const h = this.hands[k]; h.s.reset(); h.fx.reset(); h.fy.reset(); h.grip = false; } }
+  trackHands(now) {
+    const v = this.video;
+    // Pause while the Pencil is on or hovering over the glass, so the camera doesn't double up.
+    if (!this.airOn || !this.landmarker || !this.camOn || v.readyState < 2 || now - this.penNearT < 600) { this.resetHands(); this.handTxt = this.airOn ? (now - this.penNearT < 600 ? 'paused (pencil on glass)' : '–') : 'off'; return; }
+    if (v.currentTime === this.lastVT) return; this.lastVT = v.currentTime;
+    let res; try { res = this.landmarker.detectForVideo(v, now); } catch { return; }
+    const vw = v.videoWidth, vh = v.videoHeight, [cx, cy, cw, ch] = this.dispCrop, t = now / 1000;
+    const toScreen = (nx, ny) => [(1 - (nx - cx) / cw) * this.W, ((ny - cy) / ch) * this.H];   // mirrored, same crop as the picture
+    const seen = new Set(), txt = [];
+    (res.landmarks || []).forEach((L, i) => {
+      const key = res.handednesses?.[i]?.[0]?.categoryName || 'h' + i; if (seen.has(key)) return; seen.add(key);
+      const h = this.hands[key] ||= { fx: new OneEuro(), fy: new OneEuro(), s: new Stroker(this.stampFn), grip: false };
+      const Dp = (a, b) => Math.hypot((L[a].x - L[b].x) * vw, (L[a].y - L[b].y) * vh), size = Dp(0, 9) || 1;
+      // Holding a pencil = thumb tip and index tip close together. A relaxed, open hand does nothing.
+      const pd = Dp(4, 8) / size;
+      h.grip = h.grip ? pd < 0.55 : pd < 0.4;
+      // Where the pencil is pinched, nudged a little along the index finger toward the tip.
+      const px = (L[4].x + L[8].x) / 2 + (L[8].x - L[5].x) * 0.35, py = (L[4].y + L[8].y) / 2 + (L[8].y - L[5].y) * 0.35;
+      let [x, y] = toScreen(px, py); x = h.fx.f(x, t); y = h.fy.f(y, t);
+      if (h.grip) { h.s.add({ x, y, r: 10 * this.DPR, h: 0.45 }); txt.push(key + ': holding pencil'); }
+      else { h.s.reset(); txt.push(key + ': open'); }
+    });
+    for (const k in this.hands) if (!seen.has(k)) { const h = this.hands[k]; h.s.reset(); h.fx.reset(); h.fy.reset(); h.grip = false; }
+    this.handTxt = txt.join('  ') || 'no hands';
+  }
+
   // ---------- frame ----------
   frame(now) {
     const gl = this.gl, P = this.P, dt = Math.min(0.05, (now - this.last) / 1000);
     this.last = now; this.fps += (1 / Math.max(dt, 1e-3) - this.fps) * 0.05;
     if (this.fogBurstT > 0) this.fogBurstT -= dt;
     this.listen(dt);
+    if (this.hoverS && now - this.hoverT > 150) this.endHover();   // pencil lifted out of hover range
+    this.trackHands(now);
 
     // fog never returns on its own; it only thickens when you hold Fog, tap it, or blow (if Breath is on)
     if (this.cleanReq) { gl.bindFramebuffer(gl.FRAMEBUFFER, this.maskA.f); gl.clearColor(1, 1, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT); this.cleanReq = false; this.fogAcc = 0; }
@@ -266,6 +348,7 @@ export default class FogEngine {
     const norm = ([x, y, w, h]) => [x / src.w, y / src.h, w / src.w, h / src.h];
     const coverCrop = norm(cover(src.w, src.h, this.W, this.H));
     const crop = (src.live && this.wide) ? norm(contain(src.w, src.h, this.W, this.H)) : coverCrop;
+    this.dispCrop = crop;
 
     this.pass(P.down, this.blurA, u => { this.bindTex(0, this.srcTex, u.uSrc); gl.uniform4fv(u.uCrop, crop); gl.uniform4fv(u.uCover, coverCrop); gl.uniform1f(u.uMirror, src.mirror ? 1 : 0); });
     for (const r of [1, 2.2]) {
@@ -297,12 +380,14 @@ export default class FogEngine {
       this.video.srcObject = new MediaStream(s.getVideoTracks()); await this.video.play(); this.camOn = true;
       await this.zoomOut(s.getVideoTracks()[0]);
       if (s.getAudioTracks()[0]) this.setupMic(s.getAudioTracks()[0]);
+      if (this.airOn) this.loadTracker();
       return { camera: true, mic: !!this.micTrack };
     } catch {
       try {
         const s = await navigator.mediaDevices.getUserMedia({ video: vc });
         this.video.srcObject = s; await this.video.play(); this.camOn = true;
         await this.zoomOut(s.getVideoTracks()[0]);
+        if (this.airOn) this.loadTracker();
         return { camera: true, mic: false };
       } catch (e) { return { camera: false, mic: false, error: e }; }
     }
@@ -317,6 +402,9 @@ export default class FogEngine {
       } else this.zoomInfo = 'not adjustable';
     } catch { this.zoomInfo = 'not adjustable'; }
   }
+  /** Camera tracking of the hand holding the pencil. Loads the hand model the first time. */
+  setAir(on) { this.airOn = on; if (on && this.camOn) this.loadTracker(); if (!on) this.resetHands(); return on; }
+  get trackerReady() { return this.trackerState === 'ready'; }
   /** true = show the whole camera frame, false = fill the screen (crops the edges). */
   setWide(on) { this.wide = on; }
   stopCamera() {
@@ -362,7 +450,8 @@ export default class FogEngine {
   debugInfo() {
     return {
       fps: Math.round(this.fps), size: `${this.W}×${this.H}`, camera: this.camOn, mic: !!this.micTrack,
-      pencil: this.pencilSeen, zoom: this.zoomInfo, view: this.wide ? 'wide (whole frame)' : 'fill',
+      pencil: this.pencilSeen, hover: this.hoverSeen ? (this.hoverS ? 'hovering' : 'supported') : 'not seen yet',
+      air: `${this.airOn ? this.trackerState : 'off'}  ${this.handTxt}`, zoom: this.zoomInfo, view: this.wide ? 'wide (whole frame)' : 'fill',
       video: this.camOn ? `${this.video.videoWidth}×${this.video.videoHeight}` : '–',
       breath: `${this.breathOn ? 'on' : 'off'}  level ${this.micRms.toFixed(3)}  floor ${(this.noiseFloor || 0).toFixed(3)}  hiss ${this.micFlat.toFixed(2)}  ${this.blowT > 0.15 ? 'BLOWING' : ''}`,
       recording: !!this.recorder, format: pickRecordingType() || '',
@@ -373,7 +462,7 @@ export default class FogEngine {
     cancelAnimationFrame(this.raf); this.stopCamera();
     const c = this.canvas;
     c.removeEventListener('pointerdown', this.onDown); c.removeEventListener('pointermove', this.onMove);
-    c.removeEventListener('pointerup', this.onUp); c.removeEventListener('pointercancel', this.onUp);
+    c.removeEventListener('pointerup', this.onUp); c.removeEventListener('pointercancel', this.onUp); c.removeEventListener('pointerleave', this.onLeave);
     document.removeEventListener('gesturestart', this.onGesture);
     removeEventListener('resize', this.onResize); window.visualViewport?.removeEventListener('resize', this.onResize);
   }

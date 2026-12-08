@@ -20,6 +20,7 @@ export default function App() {
   const [counting, setCounting] = useState(false);
   const [breathOn, setBreathOn] = useState(false);
   const [wide, setWide] = useState(true);
+  const [airOn, setAirOn] = useState(true);
   const [review, setReview] = useState(null); // { kind: 'photo'|'video', blob, ext }
   const [debug, setDebug] = useState(false);
   const [glError, setGlError] = useState(null);
@@ -57,10 +58,10 @@ export default function App() {
   const start = useCallback(async (useCamera) => {
     setStarted(true);
     const tablet = isTablet();
-    if (!useCamera) { showHint(tablet ? 'Write on the fog with your Apple Pencil' : 'Write on the fog with your finger or mouse'); return; }
+    if (!useCamera) { showHint(tablet ? 'Move your Apple Pencil just above the glass to clear the fog' : 'Write on the fog with your finger or mouse'); return; }
     const res = await engineRef.current.startCamera();
     if (res.mic) setBreathOn(engineRef.current.setBreath(true));   // breath is on by default when there's a mic
-    if (res.camera && res.mic) showHint(tablet ? 'Write with your Apple Pencil · blow on the mic to fog it up · tap Record when ready' : 'Write on the fog · blow on the mic to fog it up · tap Record when ready');
+    if (res.camera && res.mic) showHint(tablet ? 'Hover your Apple Pencil over the glass, or hold it up to the camera · blow to fog it up' : 'Hold a pencil up to the camera to clear the fog · blow to fog it up', 8000);
     else if (res.camera) showHint('No mic, so the recording will be silent.');
     else showHint(location.protocol === 'https:' || location.hostname === 'localhost'
       ? 'Camera isn’t available here — you can still write on the fog.'
@@ -94,6 +95,11 @@ export default function App() {
     const on = engine.setBreath(!breathOn); setBreathOn(on);
     showHint(on ? 'Blow steadily on the mic (top edge of the iPad) to fog it up.' : 'Breath off.', 3500);
   }, [breathOn, showHint]);
+
+  const toggleAir = useCallback(() => {
+    const next = !airOn; setAirOn(next); engineRef.current?.setAir(next);
+    showHint(next ? 'Air on: hold the pencil up to the camera and move it.' : 'Air off: only the pencil on or over the glass clears fog.', 3000);
+  }, [airOn, showHint]);
 
   const toggleWide = useCallback(() => {
     const next = !wide; setWide(next); engineRef.current?.setWide(next);
@@ -129,7 +135,7 @@ export default function App() {
       {started && <>
         <div className="hint" style={{ opacity: hint.visible ? 1 : 0 }}>{hint.text}</div>
         <Toolbar
-          recording={recording} recSeconds={recSeconds} breathOn={breathOn} wide={wide} onWide={toggleWide}
+          recording={recording} recSeconds={recSeconds} breathOn={breathOn} wide={wide} onWide={toggleWide} airOn={airOn} onAir={toggleAir}
           onRecord={toggleRecord}
           onFogHold={on => engineRef.current?.setFogHeld(on)}
           onClean={() => engineRef.current?.clean()}
