@@ -7,7 +7,7 @@ const MS = 0.5;      // mask resolution relative to the canvas
 const PEN = 9.2;     // base line width for touch / mouse, CSS px
 const AIR = 14;      // base line width for finger drawing, CSS px
 const WIPE_MIN = 34;  // smallest knock-wipe radius, CSS px (it grows with the hand's size on camera)
-const REVEAL_DELAY = 1000, REVEAL_FADE = 4;     // 1 s after the last stroke the mirror starts clearing; fully clear 5 s after it
+const REVEAL_DELAY = 1000, REVEAL_FADE = 6;     // 1 s after the last stroke the mirror starts clearing; fully clear 7 s after it
 // "Pointing" = index finger straight while the other fingers are curled. Straightness is the cosine of the
 // bend at the finger's middle joint (1 = perfectly straight). Hysteresis: start above ON, stop below OFF.
 const IDX_ON = 0.82, IDX_OFF = 0.6, CURL = 0.45;
